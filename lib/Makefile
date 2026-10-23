@@ -360,3 +360,5 @@ obj-$(CONFIG_CONTEXT_ANALYSIS_TEST) += test_context-analysis.o
 subdir-$(CONFIG_FORTIFY_SOURCE) += test_fortify
 
 obj-$(CONFIG_LIBMULTIPATH)	+= multipath.o
+
+obj-$(CONFIG_NINTENDO_NAND_ECC) += nintendo-nand-ecc.o
