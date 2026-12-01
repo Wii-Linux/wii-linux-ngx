@@ -588,7 +588,7 @@ static struct vi_tv_mode vi_tv_modes[] = {
 	[VI_VM_PAL_480p] = {
 		.name = "PAL 480p",
 		.flags = VI_VMF_PROGRESSIVE|VI_VMF_PAL_COLOR,
-		.width = 672,
+		.width = 640,
 		.height = 448,
 		.lines = 525,
 	},
