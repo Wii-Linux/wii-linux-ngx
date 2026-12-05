@@ -2770,6 +2770,28 @@ error:
 	return err;
 }
 
+/* Remember the TX FIFO layout the firmware programs, so PIO can size its
+ * queues to match the real hardware FIFOs.  The ucode selects a FIFO via
+ * XMTFIFOCMD, then sets its [start, end] 256-byte block range in XMTFIFODEF.
+ */
+static void b43_snoop_txfifo_initval(struct b43_wldev *dev, u16 offset,
+				     u16 value)
+{
+	unsigned int start, end;
+
+	if (offset == B43_MMIO_XMTFIFOCMD) {
+		dev->txfifo_sel = (value >> 8) & 0x7;
+	} else if (offset == B43_MMIO_XMTFIFODEF) {
+		if (dev->txfifo_sel >= ARRAY_SIZE(dev->txfifo_size))
+			return;
+		start = value & 0xFF;
+		end = (value >> 8) & 0xFF;
+		if (end < start)
+			return;
+		dev->txfifo_size[dev->txfifo_sel] = (end - start + 1) * 256;
+	}
+}
+
 static int b43_write_initvals(struct b43_wldev *dev,
 			      const struct b43_iv *ivals,
 			      size_t count,
@@ -2800,6 +2822,7 @@ static int b43_write_initvals(struct b43_wldev *dev,
 
 			value = get_unaligned_be32(&iv->data.d32);
 			b43_write32(dev, offset, value);
+			b43_snoop_txfifo_initval(dev, offset, value & 0xFFFF);
 
 			iv = (const struct b43_iv *)((const uint8_t *)iv +
 							sizeof(__be16) +
@@ -2813,6 +2836,7 @@ static int b43_write_initvals(struct b43_wldev *dev,
 
 			value = be16_to_cpu(iv->data.d16);
 			b43_write16(dev, offset, value);
+			b43_snoop_txfifo_initval(dev, offset, value);
 
 			iv = (const struct b43_iv *)((const uint8_t *)iv +
 							sizeof(__be16) +
@@ -2838,6 +2862,9 @@ static int b43_upload_initvals(struct b43_wldev *dev)
 	struct b43_firmware *fw = &dev->fw;
 	const struct b43_iv *ivals;
 	size_t count;
+
+	memset(dev->txfifo_size, 0, sizeof(dev->txfifo_size));
+	dev->txfifo_sel = 0;
 
 	hdr = (const struct b43_fw_header *)(fw->initvals.data->data);
 	ivals = (const struct b43_iv *)(fw->initvals.data->data + hdr_len);
@@ -3280,6 +3307,8 @@ static int b43_chip_init(struct b43_wldev *dev)
 	err = b43_upload_initvals(dev);
 	if (err)
 		goto err_gpio_clean;
+	if (b43_using_pio_transfers(dev))
+		b43_pio_update_txqueue_sizes(dev);
 
 	err = b43_upload_initvals_band(dev);
 	if (err)

@@ -854,6 +854,11 @@ struct b43_wldev {
 	 * DMA or PIO data transfers. */
 	bool __using_pio_transfers;
 
+	/* TX FIFO sizes in bytes, as programmed by the firmware initvals
+	 * (writes to XMTFIFOCMD / XMTFIFODEF).  0 if not seen. */
+	u16 txfifo_size[5];
+	u16 txfifo_sel;
+
 	/* Various statistics about the physical device. */
 	struct b43_stats stats;
 
