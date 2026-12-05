@@ -138,10 +138,10 @@ static struct b43_pio_txqueue *b43_setup_pioqueue_tx(struct b43_wldev *dev,
 
 	q->free_packet_slots = B43_PIO_MAX_NR_TXPACKETS;
 	if (q->rev >= 8) {
-		/* The real size is unknown. 1920 only fits a single full-sized
-		 * frame, which serializes TX behind one status interrupt per
-		 * frame; 4096 is stable on a BCM4318 (core rev 9). */
-		q->buffer_size = 4096;
+		/* Default until the firmware's real FIFO sizes are known, see
+		 * b43_pio_update_txqueue_sizes().  Larger than a FIFO overruns
+		 * it, so 1920 is the largest value that fits in all of them. */
+		q->buffer_size = 1920;
 	} else {
 		q->buffer_size = b43_piotx_read16(q, B43_PIO_TXQBUFSIZE);
 		q->buffer_size -= 80;
@@ -233,6 +233,35 @@ void b43_pio_free(struct b43_wldev *dev)
 	destroy_queue_tx(pio, tx_queue_AC_VI);
 	destroy_queue_tx(pio, tx_queue_AC_BE);
 	destroy_queue_tx(pio, tx_queue_AC_BK);
+}
+
+/* Size each TX queue from the FIFO layout the firmware initvals programmed.
+ * Must be called after the initvals are uploaded.
+ */
+void b43_pio_update_txqueue_sizes(struct b43_wldev *dev)
+{
+	struct b43_pio *pio = &dev->pio;
+	struct b43_pio_txqueue *queues[] = {
+		pio->tx_queue_AC_BK, pio->tx_queue_AC_BE, pio->tx_queue_AC_VI,
+		pio->tx_queue_AC_VO, pio->tx_queue_mcast,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(queues); i++) {
+		struct b43_pio_txqueue *q = queues[i];
+		unsigned int size = dev->txfifo_size[i];
+
+		if (!q || q->rev < 8 || !size)
+			continue;
+		/* keep some spare, like we do on older cores */
+		size = size > 80 ? size - 80 : 0;
+		/* never go below the safe default (also fits a full frame) */
+		if (size < 1920)
+			size = 1920;
+		q->buffer_size = size;
+		b43dbg(dev->wl, "PIO TX queue %u: FIFO %u bytes, using %u\n",
+		       i, dev->txfifo_size[i], q->buffer_size);
+	}
 }
 
 int b43_pio_init(struct b43_wldev *dev)
