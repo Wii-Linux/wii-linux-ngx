@@ -679,27 +679,30 @@ static inline u16 ohci_frame_no(const struct ohci_hcd *ohci)
 	return (u16)tmp;
 }
 
+/*
+ * Whole-word access, since on some hardware a 16-bit store to an uncached TD
+ * wipes the rest of its doubleword. PSW[2n] is the low half of word n, as the
+ * HC sees it.
+ */
 static inline u16 ohci_hwPSW(const struct ohci_hcd *ohci,
                                const struct td *td, int index)
 {
-	__hc32 *ptr = ((__hc32 *)&td->hw->hwPSW) + (index >> 1);
-	union {
-		u16 arr[2];
-		u32 value;
-	} tmp = { .value = hc32_to_cpup(ohci, ptr) };
-	return tmp.arr[(big_endian_desc(ohci) ? index ^ 1 : index) & 1];
+	u32 w = hc32_to_cpup(ohci, ((__hc32 *)&td->hw->hwPSW) + (index >> 1));
+
+	return index & 1 ? w >> 16 : w & 0xffff;
 }
 
 static inline void ohci_set_hwPSW(const struct ohci_hcd *ohci,
 				  const struct td *td, int index, u16 value)
 {
 	__hc32 *ptr = ((__hc32 *)&td->hw->hwPSW) + (index >> 1);
-	union {
-		u16 arr[2];
-		u32 value;
-	} tmp = { .value = hc32_to_cpup(ohci, ptr) };
-	tmp.arr[(big_endian_desc(ohci) ? index ^ 1 : index) & 1] = value;
-	*ptr = cpu_to_hc32p(ohci, &tmp.value);
+	u32 w = hc32_to_cpup(ohci, ptr);
+
+	if (index & 1)
+		w = (w & 0x0000ffff) | (u32)value << 16;
+	else
+		w = (w & 0xffff0000) | value;
+	*ptr = cpu_to_hc32(ohci, w);
 }
 
 /*-------------------------------------------------------------------------*/
