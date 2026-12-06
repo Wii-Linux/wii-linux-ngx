@@ -3307,8 +3307,6 @@ static int b43_chip_init(struct b43_wldev *dev)
 	err = b43_upload_initvals(dev);
 	if (err)
 		goto err_gpio_clean;
-	if (b43_using_pio_transfers(dev))
-		b43_pio_update_txqueue_sizes(dev);
 
 	err = b43_upload_initvals_band(dev);
 	if (err)
