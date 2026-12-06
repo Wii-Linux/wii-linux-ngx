@@ -2691,7 +2691,7 @@ static void b43_gphy_op_set_rx_antenna(struct b43_wldev *dev, int antenna)
 		b43_phy_set(dev, B43_PHY_ANTWRSETT, B43_PHY_ANTWRSETT_ARXDIV);
 	else {
 		b43_phy_mask(dev, B43_PHY_ANTWRSETT,
-			     B43_PHY_ANTWRSETT_ARXDIV);
+			     ~B43_PHY_ANTWRSETT_ARXDIV);
 	}
 
 	if (phy->rev >= 2) {
