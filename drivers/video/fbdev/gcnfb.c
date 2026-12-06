@@ -44,6 +44,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -526,6 +527,8 @@ struct vi_ctl {
 	unsigned int pages;		/* buffer pairs in use: 1 or 2 */
 	unsigned int front;		/* XFB that VI is currently scanning */
 	u32 pan_offset;			/* RGB byte offset GX samples next */
+	unsigned int tile_w;		/* GX render tile size, <= EFB size */
+	unsigned int tile_h;
 	atomic_t vblank_count;		/* frames submitted by the IRQ thread */
 	wait_queue_head_t vblank_wait;
 	void *rgb_fb;
@@ -641,11 +644,21 @@ static u32 pseudo_palette[16];
  * vertical retrace GX samples that buffer as a texture, uses a 16x4 indirect
  * texture to undo GX's 4x4 RGB565 tiling in texture-coordinate space, renders
  * the result to EFB, then copies EFB to the YUYV XFB consumed by VI.
+ *
+ * The EFB is only 640x528, so a framebuffer larger than that is rendered as a
+ * grid of tiles.  Every tile is drawn with identical geometry at the EFB
+ * origin; only the texture coordinates (which window of the full-size RGB
+ * texture is sampled) and the XFB destination address change.  Tile origins
+ * stay aligned to the indirect map period (16x4) so its pattern lines up, and
+ * to 32 bytes of XFB.  The RGB texture itself is limited to 1024x1024.
  */
 #define GX_INDIRECT_WIDTH		16
 #define GX_INDIRECT_HEIGHT		4
-#define GX_WIDE_EFB_WIDTH		672
-#define GX_TALL_EFB_HEIGHT		574
+#define GX_EFB_MAX_WIDTH		640
+#define GX_EFB_MAX_HEIGHT		528
+#define GX_TILE_ALIGN_X			GX_INDIRECT_WIDTH
+#define GX_TILE_ALIGN_Y			GX_INDIRECT_HEIGHT
+#define GX_SCREEN_ORIGIN		342	/* viewport/scissor bias */
 #define GX_INDIRECT_MAP_SIZE		(GX_INDIRECT_WIDTH * \
 					 GX_INDIRECT_HEIGHT * sizeof(u32))
 #ifdef CONFIG_WII_AVE_RVL
@@ -1312,7 +1325,6 @@ static void vi_enable_interrupts(struct vi_ctl *ctl, int enable)
 #define BP_REG_COPY_CLEAR_Z		BP_REG(0x51)
 #define BP_REG_PE_COPY_EXECUTE		BP_REG(0x52)
 #define  PE_COPY_EXECUTE_TO_XFB		BIT(14)
-#define  PE_COPY_EXECUTE_YSCALE		BIT(10)
 #define  PE_COPY_EXECUTE_CLAMP		(2 << 0)
 #define  PE_DONE_TRIGGER		2
 
@@ -1372,8 +1384,7 @@ static void vi_enable_interrupts(struct vi_ctl *ctl, int enable)
 #define GX_TEV_REPLACE_ALPHA		0x08ffc0
 #define GX_IND_ORDER_TEXCOORD1_MAP1	0x000009
 #define GX_TEV_INDIRECT_RGB565		0x000270
-#define GX_IND_MTX_A_640		0x400140
-#define GX_IND_MTX_A_672		0x400150
+#define GX_IND_MTX_A(width)		(0x400000 | ((width) >> 1))
 #define GX_IND_MTX_B			0x800001
 #define GX_IND_MTX_C			0x402000
 #define GX_ALPHA_COMPARE_ALWAYS		0x3f0000
@@ -1392,10 +1403,7 @@ static void vi_enable_interrupts(struct vi_ctl *ctl, int enable)
 #define GX_FLOAT_NEG_ONE		0xbf800000
 #define GX_FLOAT_QUARTER		0x3e800000
 #define GX_FLOAT_NEG_FIVE		0xc0a00000
-#define GX_FLOAT_447			0x43df8000
-#define GX_FLOAT_573			0x440f4000
-#define GX_FLOAT_639			0x441fc000
-#define GX_FLOAT_671			0x4427c000
+#define GX_FLOAT_SIGN			BIT(31)
 
 #define CP_SR				0x00
 #define  CP_SR_IDLE_CMDS			0x0008
@@ -1540,6 +1548,48 @@ static void gx_xf_load_multi(struct vi_ctl *ctl, u16 addr, u16 count,
 		gx_fifo_write32(ctl, data[n]);
 }
 
+/*
+ * IEEE-754 single precision encoding of the positive ratio @num / @den,
+ * rounded to nearest-even, for feeding GX without touching the FPU, since
+ * it's frowned upon in kernel code.  Set GX_FLOAT_SIGN on the result for a
+ * negative value.
+ */
+static u32 gx_f32(u32 num, u32 den)
+{
+	u64 n = num, d = den, r;
+	u32 mant, rem, half;
+	int e, sh, bits, drop;
+
+	if (!num)
+		return 0;
+
+	/* scale so the integer quotient has 25 or 26 significant bits */
+	e = fls(num) - fls(den);
+	sh = 25 - e;
+	if (sh >= 0)
+		n <<= sh;
+	else
+		d <<= -sh;
+
+	n = div64_u64_rem(n, d, &r);
+
+	bits = fls64(n);
+	drop = bits - 24;
+	mant = n >> drop;
+	rem = n & (BIT(drop) - 1);
+	half = BIT(drop - 1);
+	if (rem > half || (rem == half && (r || (mant & 1))))
+		mant++;
+
+	e = bits - 1 - sh;
+	if (mant == BIT(24)) {
+		mant >>= 1;
+		e++;
+	}
+
+	return ((u32)(e + 127) << 23) | (mant & 0x7fffff);
+}
+
 static void gx_init_indirect_map(struct vi_ctl *ctl)
 {
 	u32 linear[GX_INDIRECT_WIDTH * GX_INDIRECT_HEIGHT];
@@ -1597,14 +1647,16 @@ static void gx_setup_indirect_renderer(struct vi_ctl *ctl)
 		GX_FLOAT_QUARTER, 0, 0, 0,	/* S = TEX0.s / 4 */
 		0, GX_FLOAT_ONE, 0, 0,	/* T = TEX0.t */
 	};
+	/* indirect map coordinates: one map texel per framebuffer pixel */
 	const u32 ind_coord_mtx[] = {
-		width == GX_WIDE_EFB_WIDTH ? 0x42280000 : 0x42200000, 0, 0, 0,
-		0, height == GX_TALL_EFB_HEIGHT ? 0x430f8000 : 0x42e00000, 0, 0,
+		gx_f32(width, GX_INDIRECT_WIDTH), 0, 0, 0,
+		0, gx_f32(height, GX_INDIRECT_HEIGHT), 0, 0,
 	};
+	/* orthographic, mapping a tile's 0..size-1 vertices onto clip -1..1 */
 	const u32 projection[] = {
-		width == GX_WIDE_EFB_WIDTH ? 0x3b43569b : 0x3b4d1ed9,
+		gx_f32(2, ctl->tile_w - 1),
 		GX_FLOAT_NEG_ONE,
-		height == GX_TALL_EFB_HEIGHT ? 0xbb64bf38 : 0xbb929cec,
+		GX_FLOAT_SIGN | gx_f32(2, ctl->tile_h - 1),
 		GX_FLOAT_ONE,
 		0xbb5a740e,
 		GX_FLOAT_NEG_ONE,
@@ -1731,8 +1783,7 @@ static void gx_setup_indirect_renderer(struct vi_ctl *ctl)
 		      GX_IND_ORDER_TEXCOORD1_MAP1);
 	gx_bp_set_reg(ctl, BP_REG_IND_SCALE);
 	gx_bp_set_reg(ctl, BP_REG_IND_MTX_A |
-		      (width == GX_WIDE_EFB_WIDTH ? GX_IND_MTX_A_672 :
-		       GX_IND_MTX_A_640));
+		      GX_IND_MTX_A(width));
 	gx_bp_set_reg(ctl, BP_REG_IND_MTX_B | GX_IND_MTX_B);
 	gx_bp_set_reg(ctl, BP_REG_IND_MTX_C | GX_IND_MTX_C);
 	gx_bp_set_reg(ctl, BP_REG_TEV_INDIRECT(0) |
@@ -1751,12 +1802,17 @@ static void gx_setup_indirect_renderer(struct vi_ctl *ctl)
 		      (GX_INDIRECT_HEIGHT - 1));
 }
 
-static void gx_draw_framebuffer(struct vi_ctl *ctl)
+static void gx_draw_framebuffer(struct vi_ctl *ctl, u32 x0, u32 y0)
 {
-	u32 width = ctl->mode->width == GX_WIDE_EFB_WIDTH ?
-		    GX_FLOAT_671 : GX_FLOAT_639;
-	u32 height = ctl->mode->height == GX_TALL_EFB_HEIGHT ?
-		     GX_FLOAT_573 : GX_FLOAT_447;
+	u32 width = ctl->mode->width;
+	u32 height = ctl->mode->height;
+	u32 tw = gx_f32(ctl->tile_w - 1, 1);
+	u32 th = gx_f32(ctl->tile_h - 1, 1);
+	/* the window of the framebuffer texture covered by this tile */
+	u32 s0 = gx_f32(x0, width);
+	u32 s1 = gx_f32(x0 + ctl->tile_w, width);
+	u32 t0 = gx_f32(y0, height);
+	u32 t1 = gx_f32(y0 + ctl->tile_h, height);
 
 	/*
 	 * Match GX_InvalidateTexAll().  The RGB565 framebuffer is CPU-written,
@@ -1775,30 +1831,31 @@ static void gx_draw_framebuffer(struct vi_ctl *ctl)
 	gx_fifo_write16(ctl, 4);
 	gx_fifo_write32(ctl, 0);
 	gx_fifo_write32(ctl, 0);
+	gx_fifo_write32(ctl, s0);
+	gx_fifo_write32(ctl, t0);
+	gx_fifo_write32(ctl, tw);
 	gx_fifo_write32(ctl, 0);
+	gx_fifo_write32(ctl, s1);
+	gx_fifo_write32(ctl, t0);
+	gx_fifo_write32(ctl, tw);
+	gx_fifo_write32(ctl, th);
+	gx_fifo_write32(ctl, s1);
+	gx_fifo_write32(ctl, t1);
 	gx_fifo_write32(ctl, 0);
-	gx_fifo_write32(ctl, width);
-	gx_fifo_write32(ctl, 0);
-	gx_fifo_write32(ctl, GX_FLOAT_ONE);
-	gx_fifo_write32(ctl, 0);
-	gx_fifo_write32(ctl, width);
-	gx_fifo_write32(ctl, height);
-	gx_fifo_write32(ctl, GX_FLOAT_ONE);
-	gx_fifo_write32(ctl, GX_FLOAT_ONE);
-	gx_fifo_write32(ctl, 0);
-	gx_fifo_write32(ctl, height);
-	gx_fifo_write32(ctl, 0);
-	gx_fifo_write32(ctl, GX_FLOAT_ONE);
+	gx_fifo_write32(ctl, th);
+	gx_fifo_write32(ctl, s0);
+	gx_fifo_write32(ctl, t1);
 }
 
 static void gx_set_viewport(struct vi_ctl *ctl)
 {
+	u32 tw = ctl->tile_w, th = ctl->tile_h;
 	u32 data[] = {
-		ctl->mode->width == GX_WIDE_EFB_WIDTH ? 0x43a80000 : 0x43a00000,
-		ctl->mode->height == GX_TALL_EFB_HEIGHT ? 0xc38f8000 : 0xc3600000,
+		gx_f32(tw, 2),
+		GX_FLOAT_SIGN | gx_f32(th, 2),
 		0x4b7fffff,
-		ctl->mode->width == GX_WIDE_EFB_WIDTH ? 0x44298000 : 0x44258000,
-		ctl->mode->height == GX_TALL_EFB_HEIGHT ? 0x441d4000 : 0x440d8000,
+		gx_f32(tw + 2 * GX_SCREEN_ORIGIN, 2),
+		gx_f32(th + 2 * GX_SCREEN_ORIGIN, 2),
 		0x4b7fffff,
 	};
 
@@ -1937,15 +1994,23 @@ static int gx_wait_cp_idle(struct vi_ctl *ctl)
 
 static void gx_configure_mode(struct vi_ctl *ctl)
 {
+	unsigned int width = ctl->mode->width;
+	unsigned int height = ctl->mode->height;
+
+	/* split evenly, so the tiles are all about the same size */
+	ctl->tile_w = ALIGN(DIV_ROUND_UP(width, DIV_ROUND_UP(width,
+							      GX_EFB_MAX_WIDTH)),
+			    GX_TILE_ALIGN_X);
+	ctl->tile_h = ALIGN(DIV_ROUND_UP(height, DIV_ROUND_UP(height,
+							       GX_EFB_MAX_HEIGHT)),
+			    GX_TILE_ALIGN_Y);
+
 	gx_set_viewport(ctl);
-	gx_set_scissor(ctl, ctl->mode->width, ctl->mode->height);
+	gx_set_scissor(ctl, ctl->tile_w, ctl->tile_h);
 	gx_bp_set_reg(ctl, BP_REG_ZMODE | 0x1f);
-	gx_bp_set_reg(ctl, BP_REG_COPY_Y_SCALE |
-		      (ctl->mode->height == GX_TALL_EFB_HEIGHT ? 0x127 : 0x100));
+	gx_bp_set_reg(ctl, BP_REG_COPY_Y_SCALE | 0x100);
 	gx_bp_set_reg(ctl, BP_REG_BLEND_MODE | 0x4bc);
 	gx_bp_set_reg(ctl, BP_REG_EFB_COORDS_MIN | GX_COORDS(0, 0));
-	gx_bp_set_reg(ctl, BP_REG_EFB_COORDS_MAX |
-		      GX_COORDS(ctl->mode->width - 1, ctl->mode->height - 1));
 	gx_bp_set_reg(ctl, BP_REG_XFB_STRIDE | (ctl->mode->width >> 4));
 	gx_bp_set_reg(ctl, BP_REG_XFB_ADDR |
 		      GX_TEX_IMAGE_ADDR(ctl->xfb_dma[0]));
@@ -2072,15 +2137,18 @@ static int gx_init(struct vi_ctl *ctl)
 }
 
 /*
- * Render the RGB page at @rgb_offset into XFB @xfb_idx.  Returns 0 once the
- * copy has completed, or -EIO if GX is (or has just become) faulted.
+ * Render the RGB page at @rgb_offset into XFB @xfb_idx, one EFB-sized tile at
+ * a time.  Returns 0 once the last copy has completed, or -EIO if GX is (or
+ * has just become) faulted.
  */
 static int gx_copy_efb_to_xfb(struct vi_ctl *ctl, unsigned int xfb_idx,
 			      u32 rgb_offset)
 {
-	u32 copy_mask = ctl->mode->height == GX_TALL_EFB_HEIGHT ?
-			PE_COPY_EXECUTE_YSCALE : 0;
+	unsigned int width = ctl->mode->width;
+	unsigned int height = ctl->mode->height;
 	dma_addr_t rgb_dma = ctl->rgb_fb_dma + rgb_offset;
+	unsigned int x0, y0, cw, ch;
+	dma_addr_t xfb_dma;
 	int error;
 
 	if (READ_ONCE(ctl->gx_faulted))
@@ -2088,31 +2156,44 @@ static int gx_copy_efb_to_xfb(struct vi_ctl *ctl, unsigned int xfb_idx,
 
 	dma_sync_single_for_device(ctl->dev, rgb_dma, ctl->xfb_size,
 				   DMA_TO_DEVICE);
-	error = gx_arm_pe_finish(ctl);
-	if (error)
-		goto fault;
-	/* Source page and destination XFB can change from frame to frame. */
+	/* Source page can change from frame to frame. */
 	gx_bp_set_reg(ctl, BP_REG_TEX_IMAGE3(0) | GX_TEX_IMAGE_ADDR(rgb_dma));
-	gx_bp_set_reg(ctl, BP_REG_XFB_ADDR |
-		      GX_TEX_IMAGE_ADDR(ctl->xfb_dma[xfb_idx]));
-	gx_draw_framebuffer(ctl);
-	gx_bp_set_reg(ctl, BP_REG_PE_DONE | PE_DONE_TRIGGER);
-	gx_flush(ctl);
-	error = gx_wait_pe_finish(ctl, "render");
-	if (error)
-		goto fault;
-	error = gx_arm_pe_finish(ctl);
-	if (error)
-		goto fault;
 
-	gx_bp_set_reg(ctl, BP_REG_PE_COPY_EXECUTE |
-		      PE_COPY_EXECUTE_TO_XFB | PE_COPY_EXECUTE_CLAMP |
-		      copy_mask);
-	gx_bp_set_reg(ctl, BP_REG_PE_DONE | PE_DONE_TRIGGER);
-	gx_flush(ctl);
-	error = gx_wait_pe_finish(ctl, "copy");
-	if (error)
-		goto fault;
+	for (y0 = 0; y0 < height; y0 += ctl->tile_h) {
+		for (x0 = 0; x0 < width; x0 += ctl->tile_w) {
+			/* edge tiles render in full, but copy only what's left */
+			cw = min(ctl->tile_w, width - x0);
+			ch = min(ctl->tile_h, height - y0);
+			xfb_dma = ctl->xfb_dma[xfb_idx] +
+				  y0 * ctl->xfb_stride + x0 * TV_BYTES_PER_PIXEL;
+
+			error = gx_arm_pe_finish(ctl);
+			if (error)
+				goto fault;
+			gx_bp_set_reg(ctl, BP_REG_XFB_ADDR |
+				      GX_TEX_IMAGE_ADDR(xfb_dma));
+			gx_draw_framebuffer(ctl, x0, y0);
+			gx_bp_set_reg(ctl, BP_REG_PE_DONE | PE_DONE_TRIGGER);
+			gx_flush(ctl);
+			error = gx_wait_pe_finish(ctl, "render");
+			if (error)
+				goto fault;
+			error = gx_arm_pe_finish(ctl);
+			if (error)
+				goto fault;
+
+			gx_bp_set_reg(ctl, BP_REG_EFB_COORDS_MAX |
+				      GX_COORDS(cw - 1, ch - 1));
+			gx_bp_set_reg(ctl, BP_REG_PE_COPY_EXECUTE |
+				      PE_COPY_EXECUTE_TO_XFB |
+				      PE_COPY_EXECUTE_CLAMP);
+			gx_bp_set_reg(ctl, BP_REG_PE_DONE | PE_DONE_TRIGGER);
+			gx_flush(ctl);
+			error = gx_wait_pe_finish(ctl, "copy");
+			if (error)
+				goto fault;
+		}
+	}
 
 	return 0;
 
