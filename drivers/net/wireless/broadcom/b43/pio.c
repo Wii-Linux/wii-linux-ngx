@@ -297,6 +297,7 @@ int b43_pio_init(struct b43_wldev *dev)
 	if (!pio->rx_queue)
 		goto err_destroy_mcast;
 
+	b43_pio_update_txqueue_sizes(dev);
 	b43dbg(dev->wl, "PIO initialized\n");
 	err = 0;
 out:
