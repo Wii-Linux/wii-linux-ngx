@@ -114,6 +114,7 @@ static int hlwd_sha_blocks(struct hlwd_crypto *h, struct sha1_state *s,
 	for (i = 0; i < 5; i++)
 		hlwd_crypto_write(h, SHA_H0 + i * 4, s->state[i]);
 
+	hlwd_crypto_buf_to_dev(h, 0, len);
 	hlwd_crypto_write(h, SHA_SRC, lower_32_bits(h->dma));
 	ret = hlwd_crypto_run(h, SHA_CTRL_EXEC | SHA_CTRL_IRQ | (len / SHA1_BLOCK_SIZE - 1));
 	if (!ret)
@@ -205,7 +206,10 @@ static int hlwd_sha_do_one(struct crypto_engine *engine, void *areq)
 	}
 out:
 	rctx->error = ret;
-	memzero_explicit(h->buf, min_t(u64, (u64)nbytes + 128, HLWD_CRYPTO_CHUNK));
+	len = min_t(u64, (u64)nbytes + 128, HLWD_CRYPTO_CHUNK);
+	memzero_explicit(h->buf, len);
+	/* write the zeros back, so the data does not stay in RAM */
+	hlwd_crypto_buf_to_dev(h, 0, len);
 	crypto_finalize_hash_request(engine, req, ret);
 	return 0;
 }

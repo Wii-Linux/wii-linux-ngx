@@ -135,7 +135,7 @@ static int hlwd_aes_exec(struct hlwd_crypto *h, struct hlwd_aes_ctx *ctx,
 			       (len / AES_BLOCK_SIZE - 1));
 }
 
-/* Fallback (slow): stage everything through the (uncached) coherent bounce buffer */
+/* Fallback (slow): stage everything through the bounce buffer */
 static int hlwd_aes_do_bounce(struct skcipher_request *req,
 			      struct hlwd_aes_ctx *ctx, bool decrypt, u8 *iv)
 {
@@ -150,10 +150,13 @@ static int hlwd_aes_do_bounce(struct skcipher_request *req,
 		if (decrypt)
 			memcpy(next_iv, h->buf + len - AES_BLOCK_SIZE, sizeof(next_iv));
 
+		hlwd_crypto_buf_to_dev(h, 0, len);
+		hlwd_crypto_buf_for_dev(h, HLWD_CRYPTO_CHUNK, len);
 		ret = hlwd_aes_exec(h, ctx, decrypt, iv, h->dma,
 				    h->dma + HLWD_CRYPTO_CHUNK, len);
 		if (ret)
 			break;
+		hlwd_crypto_buf_to_cpu(h, HLWD_CRYPTO_CHUNK, len);
 
 		if (!decrypt)
 			memcpy(next_iv, h->buf + HLWD_CRYPTO_CHUNK + len - AES_BLOCK_SIZE,
@@ -164,9 +167,12 @@ static int hlwd_aes_do_bounce(struct skcipher_request *req,
 		off += len;
 	}
 
-	memzero_explicit(h->buf, min_t(unsigned int, req->cryptlen, HLWD_CRYPTO_CHUNK));
-	memzero_explicit(h->buf + HLWD_CRYPTO_CHUNK,
-			 min_t(unsigned int, req->cryptlen, HLWD_CRYPTO_CHUNK));
+	len = min_t(unsigned int, req->cryptlen, HLWD_CRYPTO_CHUNK);
+	memzero_explicit(h->buf, len);
+	memzero_explicit(h->buf + HLWD_CRYPTO_CHUNK, len);
+	/* write the zeros back, so the data does not stay in RAM */
+	hlwd_crypto_buf_to_dev(h, 0, len);
+	hlwd_crypto_buf_to_dev(h, HLWD_CRYPTO_CHUNK, len);
 	return ret;
 }
 
