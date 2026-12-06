@@ -123,10 +123,36 @@ static void hlwd_aes_clear(struct hlwd_crypto *h)
 	}
 }
 
+/*
+ * The engine's DMA reuses the last 32-byte line it read, without going to
+ * memory, when the next command starts in that line. IOS and MINI clear
+ * it with a memory controller flush before each command. Copying one
+ * block from a line no request starts at (the bounce output half) does
+ * the same.
+ */
+static int hlwd_aes_drop_line(struct hlwd_crypto *h)
+{
+	dma_addr_t line = h->dma + HLWD_CRYPTO_CHUNK;
+	u32 ctrl;
+
+	hlwd_crypto_write(h, AES_SRC, lower_32_bits(line));
+	hlwd_crypto_write(h, AES_DEST, lower_32_bits(line));
+	/* EXEC without ENA: a plain one-block copy, without an interrupt */
+	hlwd_crypto_write(h, AES_CTRL, AES_CTRL_EXEC);
+	return read_poll_timeout_atomic(in_be32, ctrl, !(ctrl & AES_CTRL_EXEC),
+					0, 100, false, h->regs + AES_CTRL);
+}
+
 static int hlwd_aes_exec(struct hlwd_crypto *h, struct hlwd_aes_ctx *ctx,
 			 bool decrypt, const u8 *iv, dma_addr_t src,
 			 dma_addr_t dst, unsigned int len)
 {
+	int ret;
+
+	ret = hlwd_aes_drop_line(h);
+	if (ret)
+		return ret;
+
 	hlwd_aes_load(h, ctx->key, iv);
 	hlwd_crypto_write(h, AES_SRC, lower_32_bits(src));
 	hlwd_crypto_write(h, AES_DEST, lower_32_bits(dst));
