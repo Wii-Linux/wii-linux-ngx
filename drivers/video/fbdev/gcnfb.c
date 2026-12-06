@@ -2394,6 +2394,19 @@ static int vi_ave_get_video_format(struct vi_ctl *ctl,
 }
 
 
+/*
+ * Kill the AVE's analog output.  vi_ave_setup() brings it back.
+ */
+static void vi_ave_kill(struct vi_ctl *ctl)
+{
+	if (!ctl->i2c_client)
+		return;
+
+	if (vi_ave_out8(ctl->i2c_client, 0x04, 0) ||
+	    vi_ave_out8(ctl->i2c_client, 0x01, 0))
+		dev_warn(ctl->dev, "AVE-RVL: failed to disable analog output\n");
+}
+
 static u8 vi_ave_gamma[] = {
 	0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00,
 	0x10, 0x00, 0x10, 0x00, 0x10, 0x20, 0x40, 0x60,
@@ -3729,6 +3742,15 @@ static int vifb_suspend(struct device *dev)
 	synchronize_irq(ctl->irq);
 	if (!ctl->gx_faulted)
 		gx_wait_cp_idle(ctl);
+	/*
+	 * VI in reset makes the AVE output a dummy signal.  MINI keeps VI out of
+	 * reset while suspended, so disable it here, then let the AVE turn the
+	 * output off.  vifb_resume() sets everything up again.
+	 */
+	out_be16(ctl->io_base + VI_DCR, vi_dcr_enb(0));
+#ifdef CONFIG_WII_AVE_RVL
+	vi_ave_kill(ctl);
+#endif
 	return 0;
 }
 
