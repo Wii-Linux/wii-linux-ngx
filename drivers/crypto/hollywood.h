@@ -29,14 +29,42 @@ struct hlwd_crypto {
 	struct device *dev;
 	void __iomem *regs;
 	struct completion done;
-	u8 *buf;
+	u8 *buf;		/* bounce buffer: cached, mapped for DMA once */
 	dma_addr_t dma;
+	size_t size;
 	bool failed;
 };
 
 static inline void hlwd_crypto_write(struct hlwd_crypto *h, u32 reg, u32 val)
 {
 	out_be32(h->regs + reg, val);
+}
+
+/*
+ * The bounce buffer is cached memory. On the Wii, a byte or halfword
+ * store to uncached RAM rewrites the whole 8-byte doubleword around it.
+ * These hand ranges of the buffer between the CPU and the engine.
+ */
+
+/* The engine is about to read buf[off, off + len) */
+static inline void hlwd_crypto_buf_to_dev(struct hlwd_crypto *h,
+					  unsigned int off, unsigned int len)
+{
+	dma_sync_single_for_device(h->dev, h->dma + off, len, DMA_TO_DEVICE);
+}
+
+/* The engine is about to write buf[off, off + len) */
+static inline void hlwd_crypto_buf_for_dev(struct hlwd_crypto *h,
+					   unsigned int off, unsigned int len)
+{
+	dma_sync_single_for_device(h->dev, h->dma + off, len, DMA_FROM_DEVICE);
+}
+
+/* The engine has written buf[off, off + len) */
+static inline void hlwd_crypto_buf_to_cpu(struct hlwd_crypto *h,
+					  unsigned int off, unsigned int len)
+{
+	dma_sync_single_for_cpu(h->dev, h->dma + off, len, DMA_FROM_DEVICE);
 }
 
 static irqreturn_t hlwd_crypto_irq(int irq, void *arg)
@@ -79,6 +107,13 @@ static int hlwd_crypto_run(struct hlwd_crypto *h, u32 command)
 	return status & HLWD_CRYPTO_CTRL_ERR ? -EIO : 0;
 }
 
+static void hlwd_crypto_unmap(void *data)
+{
+	struct hlwd_crypto *h = data;
+
+	dma_unmap_single(h->dev, h->dma, h->size, DMA_BIDIRECTIONAL);
+}
+
 static struct hlwd_crypto *hlwd_crypto_init(struct platform_device *pdev,
 					      size_t bytes)
 {
@@ -101,9 +136,16 @@ static struct hlwd_crypto *hlwd_crypto_init(struct platform_device *pdev,
 	if (ret)
 		return ERR_PTR(ret);
 
-	h->buf = dmam_alloc_coherent(dev, bytes, &h->dma, GFP_KERNEL);
+	h->buf = (u8 *)devm_get_free_pages(dev, GFP_KERNEL, get_order(bytes));
 	if (!h->buf)
 		return ERR_PTR(-ENOMEM);
+	h->size = bytes;
+	h->dma = dma_map_single(dev, h->buf, bytes, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dev, h->dma))
+		return ERR_PTR(-ENOMEM);
+	ret = devm_add_action_or_reset(dev, hlwd_crypto_unmap, h);
+	if (ret)
+		return ERR_PTR(ret);
 	if (h->dma & 63)
 		return ERR_PTR(-EINVAL);
 
