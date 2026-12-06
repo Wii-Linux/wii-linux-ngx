@@ -573,25 +573,20 @@ static void si_close(struct input_dev *idev)
 	timer_delete_sync(&port->timer);
 }
 
-static int si_event(struct input_dev *idev, unsigned int type,
-		    unsigned int code, int value)
+/* The pad's motor is either on or off. */
+static int si_play_effect(struct input_dev *idev, void *data,
+			  struct ff_effect *effect)
 {
 	struct si_port *port = input_get_drvdata(idev);
-	unsigned int index = port->index;
-	void __iomem *io_base = port->drvdata->io_base;
 
-	if (type == EV_FF) {
-		if (code == FF_RUMBLE)
-			si_set_rumbling(io_base, index, value);
-	}
-
-	return value;
+	si_set_rumbling(port->drvdata->io_base, port->index,
+			effect->u.rumble.strong_magnitude ||
+			effect->u.rumble.weak_magnitude);
+	return 0;
 }
 
 static int si_setup_pad(struct input_dev *idev)
 {
-	int retval;
-
 	set_bit(EV_KEY, idev->evbit);
 	set_bit(EV_ABS, idev->evbit);
 
@@ -654,13 +649,8 @@ static int si_setup_pad(struct input_dev *idev)
 	idev->absinfo[ABS_BRAKE].flat = 16;
 
 	/* rumbling */
-	set_bit(EV_FF, idev->evbit);
-	set_bit(FF_RUMBLE, idev->ffbit);
-	retval = input_ff_create(idev, 1);
-	if (retval)
-		return retval;
-	idev->event = si_event;
-	return 0;
+	input_set_capability(idev, EV_FF, FF_RUMBLE);
+	return input_ff_create_memless(idev, NULL, si_play_effect);
 }
 
 static void si_setup_keyboard(struct input_dev *idev)
