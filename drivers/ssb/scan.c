@@ -18,6 +18,7 @@
 #include <linux/ssb/ssb_regs.h>
 #include <linux/pci.h>
 #include <linux/io.h>
+#include <linux/delay.h>
 
 #include <pcmcia/cistpl.h>
 #include <pcmcia/ds.h>
@@ -289,6 +290,18 @@ int ssb_bus_scan(struct ssb_bus *bus,
 
 	idhi = scan_read32(bus, 0, SSB_IDHIGH);
 	cc = (idhi & SSB_IDHIGH_CC) >> SSB_IDHIGH_CC_SHIFT;
+	if (cc != SSB_DEV_CHIPCOMMON && bus->bustype == SSB_BUSTYPE_SDIO) {
+		/*
+		 * The first read over SDIO can return a stale value.
+		 * Read it again so the ChipCommon core isn't missed.
+		 */
+		usleep_range(1000, 2000);
+		err = scan_switchcore(bus, 0);
+		if (err)
+			goto err_unmap;
+		idhi = scan_read32(bus, 0, SSB_IDHIGH);
+		cc = (idhi & SSB_IDHIGH_CC) >> SSB_IDHIGH_CC_SHIFT;
+	}
 	rev = (idhi & SSB_IDHIGH_RCLO);
 	rev |= (idhi & SSB_IDHIGH_RCHI) >> SSB_IDHIGH_RCHI_SHIFT;
 
