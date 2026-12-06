@@ -51,7 +51,7 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
  * yet-unsupported minor revision, but not on a yet-unsupported major revision.
  */
 #define PM_MAX_SUPPORTED_VER_MAJOR 1
-#define PM_MAX_SUPPORTED_VER_MINOR 0
+#define PM_MAX_SUPPORTED_VER_MINOR 3
 
 #define HW_AIPPROT 0x0d800070
 /*
@@ -67,6 +67,7 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
 #define AIPPROT_ENAHBIOPI BIT(0)
 
 static bool pm_supported;
+static bool downclock_supported;
 static u16 cur_ver_major, cur_ver_minor;
 
 struct wii_pm_req {
@@ -112,6 +113,12 @@ static int wii_pm_query(void)
 			cur_ver_major, cur_ver_minor,
 			PM_MAX_SUPPORTED_VER_MAJOR, PM_MAX_SUPPORTED_VER_MINOR);
 
+	/* downclocking needs a MEM1 map, loaded by the bootloader, to repair MEM1 */
+	ret = ipc_exchange_mini(&req, IPC_MINI_CODE_PM_IS_MEM1MAP_LOADED, 3, 1, 0);
+	if (ret || !req.args[0])
+		pr_warn("no MEM1 map has been loaded, downclocking while suspended is not available\n");
+	else
+		downclock_supported = true;
 
 	return 0;
 }
@@ -155,7 +162,9 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 	struct ipc_request_mini reply;
 	struct wii_pm_req r = {
 		.wake_events = IPC_MINI_PM_WAKE_POWER,
-		.options = fan_on_suspend ? IPC_MINI_PM_OPT_KEEP_FAN : 0,
+		.options = IPC_MINI_PM_OPT_KEEP_VI |
+			   (fan_on_suspend ? IPC_MINI_PM_OPT_KEEP_FAN : 0) |
+			   (downclock_supported ? IPC_MINI_PM_OPT_DOWNCLOCK : 0),
 	};
 	u32 code = IPC_MINI_CODE_PM_SUSPEND;
 	void __iomem *aipprot;
@@ -204,7 +213,7 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 		pr_info("woken by the timer\n");
 		break;
 	default:
-		if ((int)reply.args[0] < 0) {
+		if (!reply.args[0] || (int)reply.args[0] < 0) {
 			pr_err("MINI refused to suspend (%08x)\n", reply.args[0]);
 			ret = -EINVAL;
 			goto out;
@@ -212,6 +221,10 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 		else
 			pr_warn("unknown wake reason: %08x\n", reply.args[0]);
 	}
+
+	if (downclock_supported && (reply.args[1] || reply.args[2]))
+		pr_info("MEM1 repaired after downclocked suspend: %u fixed, %u uncorrectable\n",
+			reply.args[1], reply.args[2]);
 
 out:
 	iounmap(aipprot);
