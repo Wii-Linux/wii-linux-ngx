@@ -2098,6 +2098,13 @@ static void b43_phy_initg(struct b43_wldev *dev)
 		b43_phy_mask(dev, B43_PHY_CRS0, 0xBFFF);
 		b43_phy_mask(dev, B43_PHY_OFDM(0xC3), 0x7FFF);
 	}
+	/*
+	 * Some BCM4318 SDIO devices miss many received frames unless the
+	 * low 6 bits of PHY 0x4A0 are lowered from 0x38 to 0x1A, the value
+	 * WLAN interference mitigation uses.
+	 */
+	if (b43_bus_host_is_sdio(dev->dev))
+		b43_phy_maskset(dev, 0x04A0, 0xFFC0, 0x001A);
 }
 
 void b43_gphy_channel_switch(struct b43_wldev *dev,
