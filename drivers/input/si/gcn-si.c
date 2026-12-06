@@ -251,9 +251,9 @@ static void si_reset_all(void __iomem *io_base)
 static void si_set_rumbling(void __iomem *io_base, unsigned int index,
 			    int rumble)
 {
+	/* same command and analog mode as the poll set up in si_setup_polling() */
 	out_be32(io_base + SICOUTBUF(index),
-		 SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN, 0, 0) |
-		 (rumble ? 1 : 0));
+		 SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN, 0x03, rumble ? 1 : 0));
 	out_be32(io_base + SISR, SI_SR_WR);
 }
 
