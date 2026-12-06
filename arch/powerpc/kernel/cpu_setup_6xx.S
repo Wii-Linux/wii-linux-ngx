@@ -307,7 +307,7 @@ SYM_FUNC_END(setup_gekko_paired_singles)
 
 SYM_FUNC_START_LOCAL(setup_gekko_l2_hid)
 	mfspr	r8,SPRN_HID0
-	li	r9,HID0_BHTE | HID0_BTIC | HID0_DCFA | HID0_SPD
+	li	r9,HID0_DCFA | HID0_SPD
 	andc	r8,r8,r9
 	lis	r9,HID0_DPM@h
 	andc	r8,r8,r9
