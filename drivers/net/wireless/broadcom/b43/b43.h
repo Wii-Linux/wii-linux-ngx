@@ -798,6 +798,12 @@ struct b43_firmware {
 	/* Set to true, if we are using an opensource firmware.
 	 * Use this to check for proprietary vs opensource. */
 	bool opensource;
+	/*
+	 * Open firmware: its direct rate maps as it set them up
+	 * (see b43_update_basic_rates()).
+	 */
+	u16 cck_direct[16];
+	u16 ofdm_direct[16];
 	/* Set to true, if the core needs a PCM firmware, but
 	 * we failed to load one. This is always false for
 	 * core rev > 10, as these don't need PCM firmware. */

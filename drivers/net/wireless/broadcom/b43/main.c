@@ -4131,11 +4131,33 @@ b43_response_rate(const struct ieee80211_supported_band *sband, u32 brates,
 	return basic ? basic : mandatory;
 }
 
+/*
+ * The open firmware doesn't use the basic rate map. It takes the rate of
+ * an ACK or CTS from the direct map entry of the received frame's rate,
+ * so it would answer every frame at the frame's own rate. Keep its direct
+ * maps as it set them up, so b43_update_basic_rates() can point their
+ * entries at the response rates' entries instead.
+ */
+static void b43_save_direct_rates(struct b43_wldev *dev)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(dev->fw.cck_direct); i++) {
+		dev->fw.cck_direct[i] =
+			b43_shm_read16(dev, B43_SHM_SHARED,
+				       B43_SHM_SH_CCKDIRECT + 2 * i);
+		dev->fw.ofdm_direct[i] =
+			b43_shm_read16(dev, B43_SHM_SHARED,
+				       B43_SHM_SH_OFDMDIRECT + 2 * i);
+	}
+}
+
 static void b43_update_basic_rates(struct b43_wldev *dev, u32 brates)
 {
 	struct ieee80211_supported_band *sband =
 		dev->wl->hw->wiphy->bands[b43_current_band(dev->wl)];
 	const struct ieee80211_rate *rate, *resp;
+	const u16 *saved;
 	int i;
 	u16 basic, direct, offset, basic_offset, rateptr;
 
@@ -4146,23 +4168,31 @@ static void b43_update_basic_rates(struct b43_wldev *dev, u32 brates)
 		if (b43_is_cck_rate(rate->hw_value)) {
 			direct = B43_SHM_SH_CCKDIRECT;
 			basic = B43_SHM_SH_CCKBASIC;
+			saved = dev->fw.cck_direct;
 			offset = b43_plcp_get_ratecode_cck(rate->hw_value);
 			basic_offset = b43_plcp_get_ratecode_cck(resp->hw_value);
 		} else {
 			direct = B43_SHM_SH_OFDMDIRECT;
 			basic = B43_SHM_SH_OFDMBASIC;
+			saved = dev->fw.ofdm_direct;
 			offset = b43_plcp_get_ratecode_ofdm(rate->hw_value);
 			basic_offset = b43_plcp_get_ratecode_ofdm(resp->hw_value);
 		}
 		offset &= 0xF;
 		basic_offset &= 0xF;
 
-		/*
-		 * Get the pointer that we need to point to
-		 * from the direct map
-		 */
-		rateptr = b43_shm_read16(dev, B43_SHM_SHARED,
-					 direct + 2 * basic_offset);
+		if (dev->fw.opensource) {
+			rateptr = saved[basic_offset];
+			b43_shm_write16(dev, B43_SHM_SHARED,
+					direct + 2 * offset, rateptr);
+		} else {
+			/*
+			 * Get the pointer that we need to point to
+			 * from the direct map
+			 */
+			rateptr = b43_shm_read16(dev, B43_SHM_SHARED,
+						 direct + 2 * basic_offset);
+		}
 		/* and write it to the basic map */
 		b43_shm_write16(dev, B43_SHM_SHARED, basic + 2 * offset,
 				rateptr);
@@ -4981,6 +5011,8 @@ static int b43_wireless_core_init(struct b43_wldev *dev)
 	b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_PRMAXTIME, 1);
 
 	b43_rate_memory_init(dev);
+	if (dev->fw.opensource)
+		b43_save_direct_rates(dev);
 	b43_set_phytxctl_defaults(dev);
 
 	/* Minimum Contention Window */
