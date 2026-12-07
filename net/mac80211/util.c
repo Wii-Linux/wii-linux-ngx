@@ -403,13 +403,9 @@ __acquires(&local->queue_stop_reason_lock)
 _ieee80211_wake_txqs(struct ieee80211_local *local, unsigned long *flags)
 {
 	struct ieee80211_sub_if_data *sdata;
-	int n_acs = IEEE80211_NUM_ACS;
 	int i;
 
 	rcu_read_lock();
-
-	if (local->hw.queues < IEEE80211_NUM_ACS)
-		n_acs = 1;
 
 	for (i = 0; i < local->hw.queues; i++) {
 		if (local->queue_stop_reasons[i])
@@ -419,7 +415,7 @@ _ieee80211_wake_txqs(struct ieee80211_local *local, unsigned long *flags)
 		list_for_each_entry_rcu(sdata, &local->interfaces, list) {
 			int ac;
 
-			for (ac = 0; ac < n_acs; ac++) {
+			for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
 				int ac_queue = sdata->vif.hw_queue[ac];
 
 				if (ac_queue == i ||
