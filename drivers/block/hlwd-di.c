@@ -22,6 +22,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
@@ -47,6 +48,7 @@
 #define DI_CMD_READ_PHYSINFO		0xad000000
 #define DI_CMD_GET_STATUS		0xe0000000
 
+#define DI_SR_BRK			BIT(0)
 #define DI_SR_DEINTMASK		BIT(1)
 #define DI_SR_DEINT			BIT(2)
 #define DI_SR_TCINTMASK		BIT(3)
@@ -64,9 +66,11 @@
 #define DI_CR_TSTART			BIT(0)
 #define DI_CR_DMA			BIT(1)
 
+#define DI_STATUS_OK			0x00
 #define DI_STATUS_LID_OPEN		0x01
 #define DI_STATUS_DISC_CHANGED		0x02
 #define DI_STATUS_NO_DISC		0x03
+#define DI_STATUS_ID_NOT_READ		0x05
 
 #define DI_ERROR_COVER_OPENED		0x023a00
 #define DI_ERROR_NORMAL_READ_ON_DVDR	0x053000
@@ -79,6 +83,7 @@
 #define ISO9660_PVD_SECTOR		16
 #define ISO9660_VOLUME_SPACE_SIZE	80
 #define DI_DMA_BUF_SIZE		(32 * 1024)
+#define DI_TIMEOUT_PRESENCE_US		(100 * USEC_PER_MSEC)
 #define DI_TIMEOUT_STATUS_US		(5 * USEC_PER_SEC)
 #define DI_TIMEOUT_MEDIA_US		(30 * USEC_PER_SEC)
 #define DI_TIMEOUT_READ_US		(30 * USEC_PER_SEC)
@@ -136,6 +141,7 @@ struct hlwd_di {
 	bool media_validated;
 	bool using_dvdr_read;
 	bool media_changed;
+	bool vwii;
 	u32 last_cvr;
 	u32 drive_date;
 	u64 media_size;
@@ -205,8 +211,10 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 
 	ret = di_wait_idle(di, timeout_us);
 	if (ret) {
-		dev_err(di->dev, "command %08x %08x %08x timed out\n",
-			cmdbuf0, cmdbuf1, cmdbuf2);
+		/* the presence check expects to time out during spin-up */
+		if (timeout_us != DI_TIMEOUT_PRESENCE_US)
+			dev_err(di->dev, "command %08x %08x %08x timed out\n",
+				cmdbuf0, cmdbuf1, cmdbuf2);
 		return ret;
 	}
 
@@ -587,8 +595,9 @@ static int di_wait_for_status_locked(struct hlwd_di *di, const char *ctx,
 
 static int di_reset_locked(struct hlwd_di *di)
 {
-	unsigned long timeout;
-	u32 val;
+	unsigned int attempt;
+	u32 val, status;
+	int ret;
 
 	if (!di->ctrl)
 		return -ENODEV;
@@ -598,41 +607,154 @@ static int di_reset_locked(struct hlwd_di *di)
 
 	val = ioread32be(di->ctrl + HW_CTRL_RESETS);
 	iowrite32be(val & ~HW_RESETS_RSTB_DIRSTB, di->ctrl + HW_CTRL_RESETS);
-	usleep_range(1000, 2000);
+	udelay(12);
 	val = ioread32be(di->ctrl + HW_CTRL_RESETS);
 	iowrite32be(val | HW_RESETS_RSTB_DIRSTB, di->ctrl + HW_CTRL_RESETS);
-
-	timeout = jiffies + msecs_to_jiffies(1000);
-	while (!(di_read(di, DI_SR) & DI_SR_TCINTMASK)) {
-		di_write(di, DI_SR,
-			 (di_read(di, DI_SR) & ~DI_SR_INTS) | DI_SR_TCINTMASK);
-		if (time_after(jiffies, timeout)) {
-			dev_err(di->dev, "DI registers did not accept TCINTMASK, SR=%08x\n",
-				di_read(di, DI_SR));
-			return -ETIMEDOUT;
-		}
-		usleep_range(1000, 2000);
-	}
 
 	di_write(di, DI_SR, di_read(di, DI_SR) & ~(DI_SR_INTS | DI_SR_INTMASKS));
 	di_write(di, DI_CVR, di_read(di, DI_CVR) & ~(DI_CVR_CVRINTMASK |
 						     DI_CVR_CVRINT));
 	di_write(di, DI_SR, (di_read(di, DI_SR) & DI_SR_INTMASKS) | DI_SR_INTS);
 	di_write(di, DI_CVR, di_read(di, DI_CVR) | DI_CVR_CVRINT);
-	return 0;
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		ret = di_get_status_raw(di, &status);
+		if (ret != -ETIMEDOUT)
+			return ret;
+	}
+
+	dev_err(di->dev, "drive did not respond after reset\n");
+	return -ENODEV;
 }
 
-static int di_init_drive_locked(struct hlwd_di *di)
+static int di_unwedge_locked(struct hlwd_di *di)
 {
-	struct di_inquiry_response *resp = di->dma_buf;
-	u32 raw_status;
+	int ret;
+
+	if (!di_wait_idle(di, DI_TIMEOUT_STATUS_US))
+		return 0;
+
+	dev_warn(di->dev, "DI still busy, breaking off the command\n");
+	di_write(di, DI_SR, di_read(di, DI_SR) | DI_SR_BRK);
+
+	ret = di_wait_idle(di, DI_TIMEOUT_STATUS_US);
+	if (ret)
+		dev_err(di->dev, "DI is wedged, CR=%08x SR=%08x\n",
+			di_read(di, DI_CR), di_read(di, DI_SR));
+	return ret;
+}
+
+/*
+ * A drive with a disc in it won't answer until the disc spins up (8-10s).
+ * Resetting it with the inquiry still pending kills it until power-off.
+ */
+static int di_check_presence_locked(struct hlwd_di *di)
+{
+	u32 val;
+	int ret;
+
+	di_write(di, DI_SR, DI_SR_INTS);
+	di_write(di, DI_CVR, DI_CVR_CVRINT);
+
+	ret = di_do_cmd(di, DI_CMD_INQUIRY, 0,
+			sizeof(struct di_inquiry_response),
+			sizeof(struct di_inquiry_response),
+			DI_TIMEOUT_PRESENCE_US);
+	if (ret == -ETIMEDOUT) {
+		dev_info(di->dev, "drive busy, waiting for disc spin-up\n");
+		ret = di_wait_idle(di, DI_TIMEOUT_MEDIA_US);
+		if (ret) {
+			/* never answered; break it off before the reset */
+			di_write(di, DI_SR, di_read(di, DI_SR) | DI_SR_BRK);
+			msleep(100);
+		} else {
+			di_ack_sr(di, di_read(di, DI_SR));
+		}
+	}
+	if (!ret)
+		return 0;
+
+	/* drive is dead, keep it in reset */
+	val = ioread32be(di->ctrl + HW_CTRL_RESETS);
+	iowrite32be(val & ~HW_RESETS_RSTB_DIRSTB, di->ctrl + HW_CTRL_RESETS);
+	dev_err(di->dev, "pre-reset inquiry failed (%d), treating drive as absent\n",
+		ret);
+	return -ENODEV;
+}
+
+static bool di_can_skip_reset_locked(struct hlwd_di *di)
+{
+	u32 status;
+	int ret;
+
+	if (di->vwii)
+		return false;
+
+	ret = di_get_status_raw(di, &status);
+	if (ret) {
+		dev_warn(di->dev, "pre-reset status request failed: %d\n", ret);
+		return false;
+	}
+
+	/*
+	 * "Lid Open" is what a Wii drive reports while empty; a reset doesn't
+	 * change that, and inserting a disc gets its own reset anyway.
+	 */
+	switch (DI_STATUS_GET_STATUS(status)) {
+	case DI_STATUS_OK:
+	case DI_STATUS_LID_OPEN:
+	case DI_STATUS_NO_DISC:
+	case DI_STATUS_ID_NOT_READ:
+		dev_dbg(di->dev, "drive status %08x is usable, skipping reset\n",
+			status);
+		return true;
+	default:
+		dev_dbg(di->dev, "drive status %08x needs a reset\n", status);
+		return false;
+	}
+}
+
+static int di_reset_and_wait_locked(struct hlwd_di *di, const char *ctx)
+{
+	u32 status;
 	int ret;
 
 	ret = di_reset_locked(di);
 	if (ret)
 		return ret;
 
-	ret = di_wait_for_status_locked(di, "init reset", &raw_status);
+	return di_wait_for_status_locked(di, ctx, &status);
+}
+
+static int di_init_drive_locked(struct hlwd_di *di)
+{
+	struct di_inquiry_response *resp = di->dma_buf;
+	bool skipped_reset;
+	u32 raw_status;
+	int ret;
+
+	if (!di->vwii) {
+		ret = di_check_presence_locked(di);
+		if (ret)
+			return ret;
+	}
+
+	/* try to clean up already in-flight commands */
+	ret = di_unwedge_locked(di);
+	if (ret)
+		return ret;
+
+	skipped_reset = di_can_skip_reset_locked(di);
+	if (!skipped_reset) {
+		ret = di_unwedge_locked(di);
+		if (ret)
+			return ret;
+		ret = di_reset_locked(di);
+		if (ret)
+			return ret;
+	}
+
+	ret = di_wait_for_status_locked(di, "init", &raw_status);
 	if (ret)
 		return ret;
 
@@ -648,6 +770,22 @@ static int di_init_drive_locked(struct hlwd_di *di)
 	}
 
 	di->last_cvr = di_read(di, DI_CVR);
+	if (di->last_cvr & DI_CVR_CVR)
+		return 0;
+
+	ret = di_probe_media_locked(di);
+
+	/* the drive may not have been as usable as it claimed */
+	if (skipped_reset && ret && ret != -ENOMEDIUM &&
+	    !(di_read(di, DI_CR) & DI_CR_TSTART)) {
+		dev_warn(di->dev, "probe without reset failed (%d), resetting\n",
+			 ret);
+		ret = di_reset_and_wait_locked(di, "probe retry");
+		if (ret)
+			return ret;
+		di_probe_media_locked(di);
+	}
+
 	return 0;
 }
 
@@ -870,7 +1008,7 @@ static void hlwd_di_media_work(struct work_struct *work)
 		if (is_open) {
 			di_clear_media_locked(di);
 		} else {
-			if (!di_reset_locked(di))
+			if (!di_reset_and_wait_locked(di, "lid close"))
 				di_probe_media_locked(di);
 		}
 		disk_force_media_change(di->disk);
@@ -915,6 +1053,7 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	di->dev = dev;
+	di->vwii = of_machine_is_compatible("nintendo,vwii");
 	mutex_init(&di->lock);
 	platform_set_drvdata(pdev, di);
 
@@ -977,8 +1116,6 @@ static int hlwd_di_probe(struct platform_device *pdev)
 
 	mutex_lock(&di->lock);
 	ret = di_init_drive_locked(di);
-	if (!ret && !(di->last_cvr & DI_CVR_CVR))
-		di_probe_media_locked(di);
 	mutex_unlock(&di->lock);
 	if (ret)
 		goto err_put_disk;
