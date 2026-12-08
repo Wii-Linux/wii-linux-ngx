@@ -730,7 +730,8 @@ data_ready:
 	 * due to the RX-header being 30 bytes. In case the frame is
 	 * unaligned, we pad another 2 bytes. */
 	padding = (macstat & B43_RX_MAC_PADDING) ? 2 : 0;
-	skb = dev_alloc_skb(len + padding + 2);
+	/* 3 more bytes of room to align the read below. */
+	skb = dev_alloc_skb(len + padding + 2 + 3);
 	if (unlikely(!skb)) {
 		err_msg = "Out of memory";
 		goto rx_error;
@@ -738,9 +739,16 @@ data_ready:
 	skb_reserve(skb, 2);
 	skb_put(skb, len + padding);
 	if (q->rev >= 8) {
-		b43_block_read(dev, skb->data + padding, (len & ~3),
+		/* Some SDIO hosts can only DMA to a 4-byte boundary. Read the
+		 * frame there and move it into place after.
+		 */
+		u8 *buf = PTR_ALIGN(skb->data + padding, 4);
+
+		b43_block_read(dev, buf, (len & ~3),
 			       q->mmio_base + B43_PIO8_RXDATA,
 			       sizeof(u32));
+		if (buf != skb->data + padding)
+			memmove(skb->data + padding, buf, len & ~3);
 		if (len & 3) {
 			u8 *tail = wl->pio_tailspace;
 			BUILD_BUG_ON(sizeof(wl->pio_tailspace) < 4);
