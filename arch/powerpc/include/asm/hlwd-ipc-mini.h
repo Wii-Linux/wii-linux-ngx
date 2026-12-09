@@ -37,6 +37,10 @@
 /* IPC_MINI_CODE_PM_SUSPEND wake events, and the reply's reason */
 #define IPC_MINI_PM_WAKE_POWER      BIT(0)  /* power button */
 #define IPC_MINI_PM_WAKE_TIMEOUT    BIT(1)  /* timeout elapsed */
+#define IPC_MINI_PM_WAKE_USB        BIT(2)  /* USB remote wakeup, needs firmware 1.5 */
+/* IPC_MINI_CODE_PM_SUSPEND reply's args[3] (firmware 1.5): which controller(s) woke us */
+#define IPC_MINI_PM_USB_EHCI        BIT(0)
+#define IPC_MINI_PM_USB_OHCI0       BIT(1)
 /* IPC_MINI_CODE_PM_SUSPEND options (high 16 bits of args[2]) */
 #define IPC_MINI_PM_OPT_LED_ON      BIT(0)
 #define IPC_MINI_PM_OPT_LED_BLINK   BIT(1)
