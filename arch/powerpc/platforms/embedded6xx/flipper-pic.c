@@ -38,6 +38,20 @@
 
 #define FLIPPER_RESET		0x24
 
+/*
+ * Only this driver writes the mask. Keep a copy of it so interrupts don't
+ * need slow uncached reads of the register.
+ */
+static DEFINE_RAW_SPINLOCK(flipper_pic_lock);
+static u32 flipper_pic_imr;
+
+static void flipper_pic_write_imr(void __iomem *io_base, u32 clear, u32 set)
+{
+	raw_spin_lock(&flipper_pic_lock);
+	flipper_pic_imr = (flipper_pic_imr & ~clear) | set;
+	out_be32(io_base + FLIPPER_IMR, flipper_pic_imr);
+	raw_spin_unlock(&flipper_pic_lock);
+}
 
 /*
  * IRQ chip hooks.
@@ -50,7 +64,7 @@ static void flipper_pic_mask_and_ack(struct irq_data *d)
 	void __iomem *io_base = irq_data_get_irq_chip_data(d);
 	u32 mask = 1 << irq;
 
-	clrbits32(io_base + FLIPPER_IMR, mask);
+	flipper_pic_write_imr(io_base, mask, 0);
 	/* this is at least needed for RSW */
 	out_be32(io_base + FLIPPER_ICR, mask);
 }
@@ -69,7 +83,7 @@ static void flipper_pic_mask(struct irq_data *d)
 	int irq = irqd_to_hwirq(d);
 	void __iomem *io_base = irq_data_get_irq_chip_data(d);
 
-	clrbits32(io_base + FLIPPER_IMR, 1 << irq);
+	flipper_pic_write_imr(io_base, 1 << irq, 0);
 }
 
 static void flipper_pic_unmask(struct irq_data *d)
@@ -77,7 +91,7 @@ static void flipper_pic_unmask(struct irq_data *d)
 	int irq = irqd_to_hwirq(d);
 	void __iomem *io_base = irq_data_get_irq_chip_data(d);
 
-	setbits32(io_base + FLIPPER_IMR, 1 << irq);
+	flipper_pic_write_imr(io_base, 0, 1 << irq);
 }
 
 
@@ -117,7 +131,7 @@ static const struct irq_domain_ops flipper_irq_domain_ops = {
 static void __flipper_quiesce(void __iomem *io_base)
 {
 	/* mask and ack all IRQs */
-	out_be32(io_base + FLIPPER_IMR, 0x00000000);
+	flipper_pic_write_imr(io_base, ~0, 0);
 	out_be32(io_base + FLIPPER_ICR, 0xffffffff);
 }
 
@@ -168,8 +182,7 @@ unsigned int flipper_pic_get_irq(void)
 	int irq;
 	u32 irq_status;
 
-	irq_status = in_be32(io_base + FLIPPER_ICR) &
-		     in_be32(io_base + FLIPPER_IMR);
+	irq_status = in_be32(io_base + FLIPPER_ICR) & READ_ONCE(flipper_pic_imr);
 	if (irq_status == 0)
 		return 0;	/* no more IRQs pending */
 
@@ -250,9 +263,7 @@ static u32 flipper_pic_saved_imr;
 
 int flipper_pic_suspend(void *data)
 {
-	void __iomem *io_base = flipper_irq_host->host_data;
-
-	flipper_pic_saved_imr = in_be32(io_base + FLIPPER_IMR);
+	flipper_pic_saved_imr = flipper_pic_imr;
 	return 0;
 }
 
@@ -262,7 +273,7 @@ void flipper_pic_resume(void *data)
 
 	out_be32(io_base + FLIPPER_IMR, 0);
 	out_be32(io_base + FLIPPER_ICR, 0xffffffff);
-	out_be32(io_base + FLIPPER_IMR, flipper_pic_saved_imr);
+	flipper_pic_write_imr(io_base, ~0, flipper_pic_saved_imr);
 }
 
 static const struct syscore_ops flipper_pic_syscore_ops = {
