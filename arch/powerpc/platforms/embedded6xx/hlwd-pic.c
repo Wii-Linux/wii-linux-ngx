@@ -34,6 +34,20 @@
 #define HW_STARLET_ICR		0x08
 #define HW_STARLET_IMR		0x0c
 
+/*
+ * Only this driver writes the Broadway mask while Linux runs. Keep a copy
+ * of it so interrupts don't need slow uncached reads of the register.
+ */
+static DEFINE_RAW_SPINLOCK(hlwd_pic_lock);
+static u32 hlwd_pic_imr;
+
+static void hlwd_pic_write_imr(void __iomem *io_base, u32 clear, u32 set)
+{
+	raw_spin_lock(&hlwd_pic_lock);
+	hlwd_pic_imr = (hlwd_pic_imr & ~clear) | set;
+	out_be32(io_base + HW_BROADWAY_IMR, hlwd_pic_imr);
+	raw_spin_unlock(&hlwd_pic_lock);
+}
 
 /*
  * IRQ chip hooks.
@@ -45,7 +59,7 @@ static void hlwd_pic_mask(struct irq_data *d)
 	int irq = irqd_to_hwirq(d);
 	void __iomem *io_base = irq_data_get_irq_chip_data(d);
 
-	clrbits32(io_base + HW_BROADWAY_IMR, 1 << irq);
+	hlwd_pic_write_imr(io_base, 1 << irq, 0);
 }
 
 static void hlwd_pic_unmask(struct irq_data *d)
@@ -59,15 +73,22 @@ static void hlwd_pic_unmask(struct irq_data *d)
 	 * source, rather than before it runs, or it may be delivered twice.
 	 */
 	out_be32(io_base + HW_BROADWAY_ICR, 1 << irq);
-	setbits32(io_base + HW_BROADWAY_IMR, 1 << irq);
+	hlwd_pic_write_imr(io_base, 0, 1 << irq);
+}
+
+static void hlwd_pic_enable(struct irq_data *d)
+{
+	int irq = irqd_to_hwirq(d);
+	void __iomem *io_base = irq_data_get_irq_chip_data(d);
 
 	/* Make sure the ARM (aka. Starlet) doesn't handle this interrupt. */
 	clrbits32(io_base + HW_STARLET_IMR, 1 << irq);
+	hlwd_pic_unmask(d);
 }
-
 
 static struct irq_chip hlwd_pic = {
 	.name		= "hlwd-pic",
+	.irq_enable	= hlwd_pic_enable,
 	.irq_mask	= hlwd_pic_mask,
 	.irq_unmask	= hlwd_pic_unmask,
 };
@@ -97,8 +118,7 @@ static unsigned int __hlwd_pic_get_irq(struct irq_domain *h)
 	void __iomem *io_base = h->host_data;
 	u32 irq_status;
 
-	irq_status = in_be32(io_base + HW_BROADWAY_ICR) &
-		     in_be32(io_base + HW_BROADWAY_IMR);
+	irq_status = in_be32(io_base + HW_BROADWAY_ICR) & READ_ONCE(hlwd_pic_imr);
 	if (irq_status == 0)
 		return 0;	/* no more IRQs pending */
 
@@ -136,7 +156,7 @@ static void hlwd_pic_irq_cascade(struct irq_desc *desc)
 static void __hlwd_quiesce(void __iomem *io_base)
 {
 	/* mask and ack all IRQs */
-	out_be32(io_base + HW_BROADWAY_IMR, 0);
+	hlwd_pic_write_imr(io_base, ~0, 0);
 	out_be32(io_base + HW_BROADWAY_ICR, 0xffffffff);
 }
 
@@ -232,7 +252,7 @@ int hlwd_pic_suspend(void *data)
 {
 	void __iomem *io_base = hlwd_irq_host->host_data;
 
-	hlwd_pic_saved_imr = in_be32(io_base + HW_BROADWAY_IMR);
+	hlwd_pic_saved_imr = hlwd_pic_imr;
 	hlwd_pic_saved_starlet_imr = in_be32(io_base + HW_STARLET_IMR);
 	return 0;
 }
@@ -244,7 +264,7 @@ void hlwd_pic_resume(void *data)
 	out_be32(io_base + HW_BROADWAY_IMR, 0);
 	out_be32(io_base + HW_BROADWAY_ICR, 0xffffffff);
 	out_be32(io_base + HW_STARLET_IMR, hlwd_pic_saved_starlet_imr);
-	out_be32(io_base + HW_BROADWAY_IMR, hlwd_pic_saved_imr);
+	hlwd_pic_write_imr(io_base, ~0, hlwd_pic_saved_imr);
 }
 
 static const struct syscore_ops hlwd_pic_syscore_ops = {
