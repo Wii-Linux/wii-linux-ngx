@@ -210,6 +210,9 @@ static int ehci_hcd_hlwd_probe(struct platform_device *op)
 	/* cache this readonly data; minimize chip reads */
 	ehci->hcs_params = ehci_readl(ehci, &ehci->caps->hcs_params);
 
+	/* lets the root hub use remote wakeup to wake the system from suspend */
+	device_wakeup_enable(hcd->self.controller);
+
 	error = usb_add_hcd(hcd, irq, 0);
 	if (error == 0)
 		return 0;
