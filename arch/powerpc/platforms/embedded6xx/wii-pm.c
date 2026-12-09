@@ -51,7 +51,9 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
  * yet-unsupported minor revision, but not on a yet-unsupported major revision.
  */
 #define PM_MAX_SUPPORTED_VER_MAJOR 1
-#define PM_MAX_SUPPORTED_VER_MINOR 4
+#define PM_MAX_SUPPORTED_VER_MINOR 5
+/* first minor version that knows IPC_MINI_PM_WAKE_USB */
+#define PM_USB_WAKE_VER_MINOR 5
 
 #define HW_AIPPROT 0x0d800070
 /*
@@ -68,6 +70,7 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
 
 static bool pm_supported;
 static bool downclock_supported;
+static bool usb_wake_supported;
 static u16 cur_ver_major, cur_ver_minor;
 
 struct wii_pm_req {
@@ -119,6 +122,10 @@ static int wii_pm_query(void)
 		pr_warn("no MEM1 map has been loaded, downclocking while suspended is not available\n");
 	else
 		downclock_supported = true;
+
+	usb_wake_supported = cur_ver_minor >= PM_USB_WAKE_VER_MINOR;
+	if (!usb_wake_supported)
+		pr_warn("this MINI version has no USB wakeup support\n");
 
 	return 0;
 }
@@ -173,6 +180,10 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 	/* we only support mem anyways */
 	(void)state;
 
+	/* USB devices only wake us if userspace has enabled their power/wakeup */
+	if (usb_wake_supported)
+		r.wake_events |= IPC_MINI_PM_WAKE_USB;
+
 	aipprot = ioremap(HW_AIPPROT, 4);
 	if (!aipprot)
 		return -ENODEV;
@@ -211,6 +222,11 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 		break;
 	case IPC_MINI_PM_WAKE_TIMEOUT:
 		pr_info("woken by the timer\n");
+		break;
+	case IPC_MINI_PM_WAKE_USB:
+		pr_info("woken by USB remote wakeup (%s%s)\n",
+			reply.args[3] & IPC_MINI_PM_USB_EHCI ? "EHCI " : "",
+			reply.args[3] & IPC_MINI_PM_USB_OHCI0 ? "OHCI0" : "");
 		break;
 	default:
 		if (!reply.args[0] || (int)reply.args[0] < 0) {
