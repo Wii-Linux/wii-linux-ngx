@@ -51,7 +51,7 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
  * yet-unsupported minor revision, but not on a yet-unsupported major revision.
  */
 #define PM_MAX_SUPPORTED_VER_MAJOR 1
-#define PM_MAX_SUPPORTED_VER_MINOR 3
+#define PM_MAX_SUPPORTED_VER_MINOR 4
 
 #define HW_AIPPROT 0x0d800070
 /*
