@@ -78,16 +78,22 @@ static const struct sdhci_ops sdhci_hlwd_sdio_ops = {
 	.set_uhs_signaling = sdhci_set_uhs_signaling,
 };
 
+/*
+ * Neither controller has an activity LED wired up. Keep SDHCI from
+ * rewriting the host control register around every request.
+ */
 static const struct sdhci_pltfm_data sdhci_hlwd_pdata = {
 	.quirks = SDHCI_QUIRK_32BIT_DMA_ADDR |
-		  SDHCI_QUIRK_32BIT_DMA_SIZE,
+		  SDHCI_QUIRK_32BIT_DMA_SIZE |
+		  SDHCI_QUIRK_NO_LED,
 	.quirks2 = SDHCI_QUIRK2_NO_BOUNCE_BUFFER,
 	.ops = &sdhci_hlwd_ops,
 };
 
 static const struct sdhci_pltfm_data sdhci_hlwd_sdio_pdata = {
 	.quirks = SDHCI_QUIRK_32BIT_DMA_ADDR |
-		  SDHCI_QUIRK_32BIT_DMA_SIZE,
+		  SDHCI_QUIRK_32BIT_DMA_SIZE |
+		  SDHCI_QUIRK_NO_LED,
 	.quirks2 = SDHCI_QUIRK2_NO_BOUNCE_BUFFER,
 	.ops = &sdhci_hlwd_sdio_ops,
 };
