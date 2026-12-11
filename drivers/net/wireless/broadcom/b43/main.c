@@ -1965,6 +1965,7 @@ static void b43_do_interrupt_thread(struct b43_wldev *dev)
 	u32 reason;
 	u32 dma_reason[ARRAY_SIZE(dev->dma_reason)];
 	u32 merged_dma_reason = 0;
+	u32 irq_mask = dev->irq_mask;
 	int i;
 
 	if (unlikely(b43_status(dev) != B43_STAT_STARTED))
@@ -2042,8 +2043,12 @@ static void b43_do_interrupt_thread(struct b43_wldev *dev)
 	if (reason & B43_IRQ_TX_OK)
 		handle_irq_transmit_status(dev);
 
-	/* Re-enable interrupts on the device by restoring the current interrupt mask. */
-	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
+	/* Re-enable interrupts on the device by restoring the current interrupt mask.
+	 * On SDIO b43_do_interrupt() leaves the mask alone. It then only needs
+	 * writing if a handler changed it.
+	 */
+	if (!b43_bus_host_is_sdio(dev->dev) || dev->irq_mask != irq_mask)
+		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, dev->irq_mask);
 
 #if B43_DEBUG
 	if (b43_debug(dev, B43_DBG_VERBOSESTATS)) {
@@ -2118,8 +2123,11 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
 	b43_write32(dev, B43_MMIO_DMA5_REASON, dev->dma_reason[5]);
 */
 
-	/* Disable IRQs on the device. The IRQ thread handler will re-enable them. */
-	b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, 0);
+	/* Disable IRQs on the device. The IRQ thread handler will re-enable them.
+	 * SDIO skips this since the thread handler runs right after it.
+	 */
+	if (!b43_bus_host_is_sdio(dev->dev))
+		b43_write32(dev, B43_MMIO_GEN_IRQ_MASK, 0);
 	/* Save the reason bitmasks for the IRQ thread handler. */
 	dev->irq_reason = reason;
 
