@@ -100,10 +100,26 @@ static const struct sdhci_pltfm_data sdhci_hlwd_sdio_pdata = {
 
 static int sdhci_hlwd_probe(struct platform_device *pdev)
 {
-	if (of_node_name_eq(pdev->dev.of_node, "sdio"))
-		return sdhci_pltfm_init_and_add_host(pdev, &sdhci_hlwd_sdio_pdata, 0);
+	bool sdio = of_node_name_eq(pdev->dev.of_node, "sdio");
+	struct sdhci_host *host;
 
-	return sdhci_pltfm_init_and_add_host(pdev, &sdhci_hlwd_pdata, 0);
+	host = sdhci_pltfm_init(pdev, sdio ? &sdhci_hlwd_sdio_pdata :
+					     &sdhci_hlwd_pdata, 0);
+	if (IS_ERR(host))
+		return PTR_ERR(host);
+
+	sdhci_get_property(pdev);
+
+	/*
+	 * The Wi-Fi card can't come or go while the system runs. Mark it
+	 * non-removable when it's there so SDHCI doesn't check for it before
+	 * every request. A Wii mini has no card so its slot stays removable.
+	 */
+	if (sdio &&
+	    (sdhci_readl(host, SDHCI_PRESENT_STATE) & SDHCI_CARD_PRESENT))
+		host->mmc->caps |= MMC_CAP_NONREMOVABLE;
+
+	return sdhci_add_host(host);
 }
 
 static const struct of_device_id sdhci_hlwd_of_match[] = {
