@@ -2073,6 +2073,18 @@ static irqreturn_t b43_interrupt_thread_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/* Ack a reason register with 16-bit writes and skip a half with no bits
+ * to ack. On SDIO each write is a bus command. Some chips also need a
+ * read after a 32-bit write.
+ */
+static void b43_ack_irq16(struct b43_wldev *dev, u16 reg, u32 bits)
+{
+	if (bits & 0xFFFF)
+		b43_write16(dev, reg, bits & 0xFFFF);
+	if (bits >> 16)
+		b43_write16(dev, reg + 2, bits >> 16);
+}
+
 static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
 {
 	u32 reason;
@@ -2087,9 +2099,9 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
 	if (!reason)
 		return IRQ_NONE;
 
-	dev->dma_reason[0] = b43_read32(dev, B43_MMIO_DMA0_REASON)
-	    & 0x0001FC00;
 	if (!b43_using_pio_transfers(dev)) {
+		dev->dma_reason[0] = b43_read32(dev, B43_MMIO_DMA0_REASON)
+		    & 0x0001FC00;
 		dev->dma_reason[1] = b43_read32(dev, B43_MMIO_DMA1_REASON)
 		    & 0x0000DC00;
 		dev->dma_reason[2] = b43_read32(dev, B43_MMIO_DMA2_REASON)
@@ -2101,7 +2113,13 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
 	} else {
 		/* PIO only uses ring 0 (for RX_DONE). Every register access
 		 * is an SDIO transaction, which may be slow, so don't touch
-		 * the others. */
+		 * the others. Read ring 0's reason only when B43_IRQ_DMA
+		 * says it has something.
+		 */
+		dev->dma_reason[0] = 0;
+		if (reason & B43_IRQ_DMA)
+			dev->dma_reason[0] = b43_read32(dev, B43_MMIO_DMA0_REASON)
+			    & 0x0001FC00;
 		dev->dma_reason[1] = 0;
 		dev->dma_reason[2] = 0;
 		dev->dma_reason[3] = 0;
@@ -2109,8 +2127,13 @@ static irqreturn_t b43_do_interrupt(struct b43_wldev *dev)
 	}
 
 	/* ACK the interrupt. */
-	b43_write32(dev, B43_MMIO_GEN_IRQ_REASON, reason);
-	b43_write32(dev, B43_MMIO_DMA0_REASON, dev->dma_reason[0]);
+	if (b43_using_pio_transfers(dev)) {
+		b43_ack_irq16(dev, B43_MMIO_GEN_IRQ_REASON, reason);
+		b43_ack_irq16(dev, B43_MMIO_DMA0_REASON, dev->dma_reason[0]);
+	} else {
+		b43_write32(dev, B43_MMIO_GEN_IRQ_REASON, reason);
+		b43_write32(dev, B43_MMIO_DMA0_REASON, dev->dma_reason[0]);
+	}
 	if (dev->dma_reason[1])
 		b43_write32(dev, B43_MMIO_DMA1_REASON, dev->dma_reason[1]);
 	if (dev->dma_reason[2])
