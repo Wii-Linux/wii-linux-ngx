@@ -682,6 +682,11 @@ struct b43_pio {
 	struct b43_pio_txqueue *tx_queue_mcast; /* Multicast */
 
 	struct b43_pio_rxqueue *rx_queue;
+
+	/* Holds a TX header and frame to write to the FIFO in one stream
+	 * (core revision 8 and later)
+	 */
+	u8 *txbuf;
 };
 
 /* Context information for a noise calculation (Link Quality). */
