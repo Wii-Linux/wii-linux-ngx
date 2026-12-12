@@ -661,7 +661,10 @@ static bool pio_rx_frame(struct b43_pio_rxqueue *q)
 		ctl = b43_piorx_read32(q, B43_PIO8_RXCTL);
 		if (!(ctl & B43_PIO8_RXCTL_FRAMERDY))
 			return false;
-		b43_piorx_write32(q, B43_PIO8_RXCTL,
+		/* FRAMERDY is in the low half. A 16-bit write needs no read
+		 * after it on SDIO.
+		 */
+		b43_piorx_write16(q, B43_PIO8_RXCTL,
 				  B43_PIO8_RXCTL_FRAMERDY);
 		for (i = 0; i < 10; i++) {
 			ctl = b43_piorx_read32(q, B43_PIO8_RXCTL);
