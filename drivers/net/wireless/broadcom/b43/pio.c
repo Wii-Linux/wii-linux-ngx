@@ -227,6 +227,8 @@ void b43_pio_free(struct b43_wldev *dev)
 		return;
 	pio = &dev->pio;
 
+	kfree(pio->txbuf);
+	pio->txbuf = NULL;
 	destroy_queue_rx(pio, rx_queue);
 	destroy_queue_tx(pio, tx_queue_mcast);
 	destroy_queue_tx(pio, tx_queue_AC_VO);
@@ -298,11 +300,32 @@ int b43_pio_init(struct b43_wldev *dev)
 		goto err_destroy_mcast;
 
 	b43_pio_update_txqueue_sizes(dev);
+
+	if (dev->dev->core_rev >= 8) {
+		/* Big enough for any frame pio_tx_frame_4byte_queue() writes.
+		 * b43_pio_tx() takes no frame longer than its queue.
+		 */
+		struct b43_pio_txqueue *queues[] = {
+			pio->tx_queue_AC_BK, pio->tx_queue_AC_BE,
+			pio->tx_queue_AC_VI, pio->tx_queue_AC_VO,
+			pio->tx_queue_mcast,
+		};
+		unsigned int i, size = 0;
+
+		for (i = 0; i < ARRAY_SIZE(queues); i++)
+			size = max_t(unsigned int, size, queues[i]->buffer_size);
+		pio->txbuf = kmalloc(size, GFP_KERNEL);
+		if (!pio->txbuf)
+			goto err_destroy_rx;
+	}
+
 	b43dbg(dev->wl, "PIO initialized\n");
 	err = 0;
 out:
 	return err;
 
+err_destroy_rx:
+	destroy_queue_rx(pio, rx_queue);
 err_destroy_mcast:
 	destroy_queue_tx(pio, tx_queue_mcast);
 err_destroy_vo:
@@ -400,74 +423,47 @@ static void pio_tx_frame_2byte_queue(struct b43_pio_txpacket *pack,
 	b43_piotx_write16(q, B43_PIO_TXCTL, ctl);
 }
 
-static u32 tx_write_4byte_queue(struct b43_pio_txqueue *q,
-				u32 ctl,
-				const void *_data,
-				unsigned int data_len)
-{
-	struct b43_wldev *dev = q->dev;
-	struct b43_wl *wl = dev->wl;
-	const u8 *data = _data;
-
-	ctl |= B43_PIO8_TXCTL_0_7 | B43_PIO8_TXCTL_8_15 |
-	       B43_PIO8_TXCTL_16_23 | B43_PIO8_TXCTL_24_31;
-	b43_piotx_write32(q, B43_PIO8_TXCTL, ctl);
-
-	b43_block_write(dev, data, (data_len & ~3),
-			q->mmio_base + B43_PIO8_TXDATA,
-			sizeof(u32));
-	if (data_len & 3) {
-		u8 *tail = wl->pio_tailspace;
-		BUILD_BUG_ON(sizeof(wl->pio_tailspace) < 4);
-
-		memset(tail, 0, 4);
-		/* Write the last few bytes. */
-		ctl &= ~(B43_PIO8_TXCTL_8_15 | B43_PIO8_TXCTL_16_23 |
-			 B43_PIO8_TXCTL_24_31);
-		switch (data_len & 3) {
-		case 3:
-			ctl |= B43_PIO8_TXCTL_16_23 | B43_PIO8_TXCTL_8_15;
-			tail[0] = data[data_len - 3];
-			tail[1] = data[data_len - 2];
-			tail[2] = data[data_len - 1];
-			break;
-		case 2:
-			ctl |= B43_PIO8_TXCTL_8_15;
-			tail[0] = data[data_len - 2];
-			tail[1] = data[data_len - 1];
-			break;
-		case 1:
-			tail[0] = data[data_len - 1];
-			break;
-		}
-		b43_piotx_write32(q, B43_PIO8_TXCTL, ctl);
-		b43_block_write(dev, tail, 4,
-				q->mmio_base + B43_PIO8_TXDATA,
-				sizeof(u32));
-	}
-
-	return ctl;
-}
-
+/* Write the TX header and the frame to the FIFO as one stream from a
+ * copy in one buffer. That takes fewer bus transfers than writing them
+ * separately and leaves only the end as a partial word. Every TXCTL bit
+ * is in the low half. A 16-bit write needs no read after it on SDIO.
+ */
 static void pio_tx_frame_4byte_queue(struct b43_pio_txpacket *pack,
 				     const u8 *hdr, unsigned int hdrlen)
 {
 	struct b43_pio_txqueue *q = pack->queue;
-	const char *frame = pack->skb->data;
-	unsigned int frame_len = pack->skb->len;
-	u32 ctl;
+	struct b43_wldev *dev = q->dev;
+	struct sk_buff *skb = pack->skb;
+	unsigned int len = hdrlen + skb->len;
+	u8 *buf = dev->pio.txbuf;
+	u16 ctl;
+
+	memcpy(buf, hdr, hdrlen);
+	memcpy(buf + hdrlen, skb->data, skb->len);
 
 	ctl = b43_piotx_read32(q, B43_PIO8_TXCTL);
-	ctl |= B43_PIO8_TXCTL_FREADY;
+	ctl |= B43_PIO8_TXCTL_FREADY | B43_PIO8_TXCTL_0_7 |
+	       B43_PIO8_TXCTL_8_15 | B43_PIO8_TXCTL_16_23 |
+	       B43_PIO8_TXCTL_24_31;
 	ctl &= ~B43_PIO8_TXCTL_EOF;
-
-	/* Transfer the header data. */
-	ctl = tx_write_4byte_queue(q, ctl, hdr, hdrlen);
-	/* Transfer the frame data. */
-	ctl = tx_write_4byte_queue(q, ctl, frame, frame_len);
-
+	b43_piotx_write16(q, B43_PIO8_TXCTL, ctl);
+	b43_block_write(dev, buf, len & ~3, q->mmio_base + B43_PIO8_TXDATA,
+			sizeof(u32));
+	if (len & 3) {
+		/* Enable only the first (len & 3) bytes of the last word */
+		memset(buf + len, 0, 4 - (len & 3));
+		ctl &= ~(B43_PIO8_TXCTL_8_15 | B43_PIO8_TXCTL_16_23 |
+			 B43_PIO8_TXCTL_24_31);
+		if ((len & 3) >= 2)
+			ctl |= B43_PIO8_TXCTL_8_15;
+		if ((len & 3) == 3)
+			ctl |= B43_PIO8_TXCTL_16_23;
+		b43_piotx_write16(q, B43_PIO8_TXCTL, ctl);
+		b43_block_write(dev, buf + (len & ~3), 4,
+				q->mmio_base + B43_PIO8_TXDATA, sizeof(u32));
+	}
 	ctl |= B43_PIO8_TXCTL_EOF;
-	b43_piotx_write32(q, B43_PIO_TXCTL, ctl);
+	b43_piotx_write16(q, B43_PIO8_TXCTL, ctl);
 }
 
 static int pio_tx_frame(struct b43_pio_txqueue *q,
