@@ -611,7 +611,13 @@ void b43_pio_handle_txstatus(struct b43_wldev *dev,
 	q->buffer_used -= total_len;
 	q->free_packet_slots += 1;
 
+	/* Softirqs raised by the status (TCP sending more) wait until the
+	 * slot is back and the queue is awake.
+	 */
+	local_bh_disable();
+	spin_lock(&dev->wl->rx_lock);
 	ieee80211_tx_status_skb(dev->wl->hw, pack->skb);
+	spin_unlock(&dev->wl->rx_lock);
 	pack->skb = NULL;
 	list_add(&pack->list, &q->packets_list);
 
@@ -622,6 +628,7 @@ void b43_pio_handle_txstatus(struct b43_wldev *dev,
 	}
 	/* Frames may be waiting in the driver queue. */
 	ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
+	local_bh_enable();
 }
 
 /* Returns whether we should fetch another frame. */
