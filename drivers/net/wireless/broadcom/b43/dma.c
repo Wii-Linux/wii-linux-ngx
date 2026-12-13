@@ -1466,6 +1466,10 @@ void b43_dma_handle_txstatus(struct b43_wldev *dev,
 		}
 	}
 
+	/* Softirqs raised by the status (TCP sending more) wait until the
+	 * slots are free and the queue is awake.
+	 */
+	local_bh_disable();
 	ops = ring->ops;
 	while (1) {
 		B43_WARN_ON(slot < 0 || slot >= ring->nr_slots);
@@ -1528,7 +1532,9 @@ void b43_dma_handle_txstatus(struct b43_wldev *dev,
 				ring->nr_failed_tx_packets++;
 			ring->nr_total_packet_tries += status->frame_count;
 #endif /* DEBUG */
+			spin_lock(&dev->wl->rx_lock);
 			ieee80211_tx_status_skb(dev->wl->hw, meta->skb);
+			spin_unlock(&dev->wl->rx_lock);
 
 			/* skb will be freed by ieee80211_tx_status_skb().
 			 * Poison our pointer. */
@@ -1574,6 +1580,7 @@ void b43_dma_handle_txstatus(struct b43_wldev *dev,
 	}
 	/* Add work to the queue. */
 	ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
+	local_bh_enable();
 }
 
 static void dma_rx(struct b43_dmaring *ring, int *slot)
