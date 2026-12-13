@@ -2033,6 +2033,12 @@ static void b43_do_interrupt_thread(struct b43_wldev *dev)
 			b43_pio_rx(dev->pio.rx_queue);
 		else
 			b43_dma_rx(dev->dma.rx_ring);
+		/* The poll runs at local_bh_enable() */
+		if (!skb_queue_empty(&dev->wl->rx_queue)) {
+			local_bh_disable();
+			napi_schedule(&dev->wl->napi);
+			local_bh_enable();
+		}
 	}
 	B43_WARN_ON(dma_reason[1] & B43_DMAIRQ_RX_DONE);
 	B43_WARN_ON(dma_reason[2] & B43_DMAIRQ_RX_DONE);
@@ -2059,6 +2065,33 @@ static void b43_do_interrupt_thread(struct b43_wldev *dev)
 		}
 	}
 #endif
+}
+
+/* Hands received frames to mac80211 so GRO can merge TCP segments */
+static int b43_napi_poll(struct napi_struct *napi, int budget)
+{
+	struct b43_wl *wl = container_of(napi, struct b43_wl, napi);
+	struct sk_buff *skb;
+	int done = 0;
+
+	spin_lock(&wl->rx_lock);
+	while (done < budget && (skb = skb_dequeue(&wl->rx_queue))) {
+		ieee80211_rx_napi(wl->hw, NULL, skb, napi);
+		done++;
+	}
+	spin_unlock(&wl->rx_lock);
+
+	if (done < budget)
+		napi_complete_done(napi, done);
+	return done;
+}
+
+static void b43_wireless_free(struct b43_wl *wl)
+{
+	netif_napi_del(&wl->napi);
+	free_netdev(wl->napi_dev);
+	skb_queue_purge(&wl->rx_queue);
+	ieee80211_free_hw(wl->hw);
 }
 
 /* Interrupt thread handler. Handles device interrupts in thread context. */
@@ -4499,6 +4532,8 @@ redo:
 		b43_sdio_free_irq(dev);
 	else
 		free_irq(dev->dev->irq, dev);
+	napi_disable(&wl->napi);
+	skb_queue_purge(&wl->rx_queue);
 	mutex_lock(&wl->mutex);
 	dev = wl->current_dev;
 	if (!dev)
@@ -4536,11 +4571,12 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
 	B43_WARN_ON(b43_status(dev) != B43_STAT_INITIALIZED);
 
 	drain_txstatus_queue(dev);
+	napi_enable(&dev->wl->napi);
 	if (b43_bus_host_is_sdio(dev->dev)) {
 		err = b43_sdio_request_irq(dev, b43_sdio_interrupt_handler);
 		if (err) {
 			b43err(dev->wl, "Cannot request SDIO IRQ\n");
-			goto out;
+			goto err_napi;
 		}
 	} else {
 		err = request_threaded_irq(dev->dev->irq, b43_interrupt_handler,
@@ -4549,7 +4585,7 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
 		if (err) {
 			b43err(dev->wl, "Cannot request IRQ-%d\n",
 			       dev->dev->irq);
-			goto out;
+			goto err_napi;
 		}
 	}
 
@@ -4567,7 +4603,10 @@ static int b43_wireless_core_start(struct b43_wldev *dev)
 	b43_leds_init(dev);
 
 	b43dbg(dev->wl, "Wireless interface started\n");
-out:
+	return 0;
+
+err_napi:
+	napi_disable(&dev->wl->napi);
 	return err;
 }
 
@@ -5693,10 +5732,8 @@ static void b43_sprom_fixup(struct ssb_bus *bus)
 
 static void b43_wireless_exit(struct b43_bus_dev *dev, struct b43_wl *wl)
 {
-	struct ieee80211_hw *hw = wl->hw;
-
 	ssb_set_devtypedata(dev->sdev, NULL);
-	ieee80211_free_hw(hw);
+	b43_wireless_free(wl);
 }
 #endif
 
@@ -5752,6 +5789,15 @@ static struct b43_wl *b43_wireless_init(struct b43_bus_dev *dev)
 		wl->tx_queue_stopped[queue_num] = false;
 	}
 
+	skb_queue_head_init(&wl->rx_queue);
+	spin_lock_init(&wl->rx_lock);
+	wl->napi_dev = alloc_netdev_dummy(0);
+	if (!wl->napi_dev) {
+		ieee80211_free_hw(hw);
+		return ERR_PTR(-ENOMEM);
+	}
+	netif_napi_add(wl->napi_dev, &wl->napi, b43_napi_poll);
+
 	snprintf(chip_name, ARRAY_SIZE(chip_name),
 		 (dev->chip_id > 0x9999) ? "%d" : "%04X", dev->chip_id);
 	b43info(wl, "Broadcom %s WLAN found (core revision %u)\n", chip_name,
@@ -5793,7 +5839,7 @@ static int b43_bcma_probe(struct bcma_device *core)
 	return err;
 
 bcma_err_wireless_exit:
-	ieee80211_free_hw(wl->hw);
+	b43_wireless_free(wl);
 bcma_out:
 	kfree(dev);
 	return err;
@@ -5824,7 +5870,7 @@ static void b43_bcma_remove(struct bcma_device *core)
 	b43_rng_exit(wl);
 
 	b43_leds_unregister(wl);
-	ieee80211_free_hw(wl->hw);
+	b43_wireless_free(wl);
 	kfree(dev);
 }
 

@@ -973,6 +973,17 @@ struct b43_wl {
 	/* Packet transmit work */
 	struct work_struct tx_work;
 
+	/* Received frames wait here for b43_napi_poll() to hand them to
+	 * mac80211 for GRO.
+	 */
+	struct net_device *napi_dev;
+	struct napi_struct napi;
+	struct sk_buff_head rx_queue;
+	/* mac80211 doesn't allow ieee80211_rx_napi() and
+	 * ieee80211_tx_status_skb() to run at the same time.
+	 */
+	spinlock_t rx_lock;
+
 	/* Queue of packets to be transmitted. */
 	struct sk_buff_head tx_queue[B43_QOS_QUEUE_NUM];
 
