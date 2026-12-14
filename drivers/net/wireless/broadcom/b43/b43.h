@@ -683,6 +683,14 @@ struct b43_pio {
 
 	struct b43_pio_rxqueue *rx_queue;
 
+	/* Frames on all TX queues that wait for their TX status, the most
+	 * that may wait at once, and the mac80211 queues stopped until fewer
+	 * wait. See b43_pio_init().
+	 */
+	unsigned int tx_pending;
+	unsigned int max_tx_pending;
+	unsigned long tx_pending_stopped;
+
 	/* Holds a TX header and frame to write to the FIFO in one stream
 	 * (core revision 8 and later)
 	 */
