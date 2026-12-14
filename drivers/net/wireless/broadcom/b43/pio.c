@@ -301,6 +301,15 @@ int b43_pio_init(struct b43_wldev *dev)
 
 	b43_pio_update_txqueue_sizes(dev);
 
+	/* The open firmware writes each TX status to the TX status FIFO
+	 * without checking for room. The FIFO holds 16. Statuses get lost or
+	 * garbled when more frames than that wait and the host is slow to
+	 * read them.
+	 */
+	pio->tx_pending = 0;
+	pio->max_tx_pending = dev->fw.opensource ? 16 : UINT_MAX;
+	pio->tx_pending_stopped = 0;
+
 	if (dev->dev->core_rev >= 8) {
 		/* Big enough for any frame pio_tx_frame_4byte_queue() writes.
 		 * b43_pio_tx() takes no frame longer than its queue.
@@ -511,6 +520,7 @@ static int pio_tx_frame(struct b43_pio_txqueue *q,
 	/* Update the queue statistics. */
 	q->buffer_used += roundup(skb->len + hdrlen, 4);
 	q->free_packet_slots -= 1;
+	dev->pio.tx_pending++;
 
 	return 0;
 }
@@ -542,6 +552,14 @@ int b43_pio_tx(struct b43_wldev *dev, struct sk_buff *skb)
 	if (unlikely(total_len > q->buffer_size)) {
 		err = -ENOBUFS;
 		b43dbg(dev->wl, "PIO: TX packet longer than queue.\n");
+		goto out;
+	}
+	if (unlikely(dev->pio.tx_pending >= dev->pio.max_tx_pending)) {
+		/* Wait for a TX status. See b43_pio_init(). */
+		err = -EBUSY;
+		b43_stop_queue(dev, skb_get_queue_mapping(skb));
+		__set_bit(skb_get_queue_mapping(skb),
+			  &dev->pio.tx_pending_stopped);
 		goto out;
 	}
 	B43_WARN_ON(q->buffer_used > q->buffer_size);
@@ -592,6 +610,7 @@ void b43_pio_handle_txstatus(struct b43_wldev *dev,
 	struct b43_pio_txpacket *pack = NULL;
 	unsigned int total_len;
 	struct ieee80211_tx_info *info;
+	unsigned int i;
 
 	q = parse_cookie(dev, status->cookie, &pack);
 	if (unlikely(!q))
@@ -606,6 +625,7 @@ void b43_pio_handle_txstatus(struct b43_wldev *dev,
 	total_len = roundup(total_len, 4);
 	q->buffer_used -= total_len;
 	q->free_packet_slots += 1;
+	dev->pio.tx_pending--;
 
 	/* Softirqs raised by the status (TCP sending more) wait until the
 	 * slot is back and the queue is awake.
@@ -621,6 +641,15 @@ void b43_pio_handle_txstatus(struct b43_wldev *dev,
 		q->stopped = false;
 		dev->wl->tx_queue_stopped[q->queue_prio] = false;
 		b43_wake_queue(dev, q->queue_prio);
+	}
+	if (dev->pio.tx_pending_stopped) {
+		/* Room in the TX status FIFO again */
+		for_each_set_bit(i, &dev->pio.tx_pending_stopped,
+				 B43_QOS_QUEUE_NUM) {
+			dev->wl->tx_queue_stopped[i] = false;
+			b43_wake_queue(dev, i);
+		}
+		dev->pio.tx_pending_stopped = 0;
 	}
 	/* Frames may be waiting in the driver queue. */
 	ieee80211_queue_work(dev->wl->hw, &dev->wl->tx_work);
