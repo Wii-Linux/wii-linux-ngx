@@ -876,6 +876,8 @@ struct b43_wldev {
 	/* TX FIFO sizes in bytes, as programmed by the firmware initvals
 	 * (writes to XMTFIFOCMD / XMTFIFODEF).  0 if not seen. */
 	u16 txfifo_size[5];
+	/* First 256-byte block of each TX FIFO (valid if its size is set) */
+	u8 txfifo_start[5];
 	u16 txfifo_sel;
 
 	/* Various statistics about the physical device. */

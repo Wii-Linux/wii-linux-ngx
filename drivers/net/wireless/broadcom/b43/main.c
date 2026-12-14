@@ -2852,6 +2852,7 @@ static void b43_snoop_txfifo_initval(struct b43_wldev *dev, u16 offset,
 		end = (value >> 8) & 0xFF;
 		if (end < start)
 			return;
+		dev->txfifo_start[dev->txfifo_sel] = start;
 		dev->txfifo_size[dev->txfifo_sel] = (end - start + 1) * 256;
 	}
 }
