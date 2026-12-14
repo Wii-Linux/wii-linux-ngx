@@ -544,15 +544,11 @@ int b43_pio_tx(struct b43_wldev *dev, struct sk_buff *skb)
 		b43dbg(dev->wl, "PIO: TX packet longer than queue.\n");
 		goto out;
 	}
-	if (unlikely(q->free_packet_slots == 0)) {
-		err = -ENOBUFS;
-		b43warn(dev->wl, "PIO: TX packet overflow.\n");
-		goto out;
-	}
 	B43_WARN_ON(q->buffer_used > q->buffer_size);
 
-	if (total_len > (q->buffer_size - q->buffer_used)) {
-		/* Not enough memory on the queue. */
+	if (q->free_packet_slots == 0 ||
+	    total_len > (q->buffer_size - q->buffer_used)) {
+		/* No free slot or not enough memory on the queue. */
 		err = -EBUSY;
 		b43_stop_queue(dev, skb_get_queue_mapping(skb));
 		q->stopped = true;
