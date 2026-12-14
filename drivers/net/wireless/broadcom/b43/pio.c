@@ -237,6 +237,51 @@ void b43_pio_free(struct b43_wldev *dev)
 	destroy_queue_tx(pio, tx_queue_AC_BK);
 }
 
+static void b43_pio_set_txfifo(struct b43_wldev *dev, unsigned int fifo,
+			       unsigned int start, unsigned int end)
+{
+	u16 cmd = 0x8000 | (fifo << 8);
+
+	/* The same sequence the initvals use */
+	b43_write16(dev, B43_MMIO_XMTFIFOCMD, cmd);
+	b43_write16(dev, B43_MMIO_XMTFIFODEF, start | (end << 8));
+	b43_write16(dev, B43_MMIO_XMTFIFOCMD, cmd);
+	dev->txfifo_start[fifo] = start;
+	dev->txfifo_size[fifo] = (end - start + 1) * 256;
+}
+
+/* Without QoS all data goes through the BE queue and the BK, VI, and VO
+ * FIFOs sit empty. Give BE their memory and leave each of them 1 block.
+ * BE then holds 5 full-size frames instead of 1. The next frame can go
+ * in while the last one is still being sent.
+ */
+static void b43_pio_merge_txfifos(struct b43_wldev *dev)
+{
+	unsigned int first, last, i;
+
+	/* Only tested with the open firmware */
+	if (dev->qos_enabled || !dev->fw.opensource)
+		return;
+
+	/* BK, BE, VI, and VO must be known and next to each other */
+	for (i = 0; i < 4; i++) {
+		if (!dev->txfifo_size[i])
+			return;
+	}
+	for (i = 0; i < 3; i++) {
+		if (dev->txfifo_start[i + 1] !=
+		    dev->txfifo_start[i] + dev->txfifo_size[i] / 256)
+			return;
+	}
+	first = dev->txfifo_start[0];
+	last = dev->txfifo_start[3] + dev->txfifo_size[3] / 256 - 1;
+
+	b43_pio_set_txfifo(dev, 0, first, first);
+	b43_pio_set_txfifo(dev, 1, first + 1, last - 2);
+	b43_pio_set_txfifo(dev, 2, last - 1, last - 1);
+	b43_pio_set_txfifo(dev, 3, last, last);
+}
+
 /* Size each TX queue from the FIFO layout the firmware initvals programmed.
  * Must be called after the initvals are uploaded.
  */
@@ -257,9 +302,6 @@ void b43_pio_update_txqueue_sizes(struct b43_wldev *dev)
 			continue;
 		/* keep some spare, like we do on older cores */
 		size = size > 80 ? size - 80 : 0;
-		/* never go below the safe default (also fits a full frame) */
-		if (size < 1920)
-			size = 1920;
 		q->buffer_size = size;
 		b43dbg(dev->wl, "PIO TX queue %u: FIFO %u bytes, using %u\n",
 		       i, dev->txfifo_size[i], q->buffer_size);
@@ -299,6 +341,7 @@ int b43_pio_init(struct b43_wldev *dev)
 	if (!pio->rx_queue)
 		goto err_destroy_mcast;
 
+	b43_pio_merge_txfifos(dev);
 	b43_pio_update_txqueue_sizes(dev);
 
 	/* The open firmware writes each TX status to the TX status FIFO
