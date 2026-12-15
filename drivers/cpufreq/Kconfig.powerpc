@@ -14,6 +14,18 @@ config CPU_FREQ_PMAC64
 	  This adds support for frequency switching on Apple iMac G5,
 	  and some of the more recent desktop G5 machines as well.
 
+config WII_CPUFREQ
+	tristate "Nintendo Wii system clock scaling"
+	depends on WII_PM && CPU_FREQ
+	help
+	  This adds support for changing the CPU frequency of the Nintendo Wii
+	  by changing its system clock live through the MINI firmware.  It
+	  needs a MEM1 map for the lower clock, loaded by the bootloader.
+
+	  Changing the clock stops the CPU for a few dozen milliseconds, and
+	  leaves its caches and branch predictors empty, so a governor that
+	  switches dynamically should not do it more often than needed.
+
 config PPC_PASEMI_CPUFREQ
 	bool "Support for PA Semi PWRficient"
 	depends on PPC_PASEMI
