@@ -54,6 +54,20 @@
 			reg = <0x13c00000 0x00200000>; /* 2 MiB, MEM2 */
 		};
 
+		/*
+		 * Reusable pool for the VI XFBs, which must not live in MEM1
+		 * (MEM1 is unusable while the Hollywood clock is switched).
+		 * Nothing is permanently reserved: the pages are lent out to
+		 * movable allocations whenever no XFB occupies them, and size
+		 * only bounds the largest XFB allocation.
+		 */
+		XFB_CMA: xfb-cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x01000000>; /* 16 MiB */
+			alloc-ranges = <0x10000000 0x04000000>; /* MEM2 */
+		};
+
 		EFB: efb@8000000 {
 			reg = <0x08000000 0x00300000>;
 			no-map;
@@ -110,6 +124,7 @@
 			interrupts = <8>;
 			efb-start = <0x08000000>;
 			efb-size = <0x00300000>;
+			memory-region = <&XFB_CMA>;
 		};
 
 		processor-interface@c003000 {

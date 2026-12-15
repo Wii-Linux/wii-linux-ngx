@@ -34,8 +34,10 @@
 
 #define pr_fmt(fmt)     DRV_MODULE_NAME ": " fmt
 
+#include <linux/cma.h>
 #include <linux/completion.h>
 #include <linux/console.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -52,12 +54,15 @@
 #include <linux/of_platform.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+
+#include <asm/wii-pm.h>
 #include <asm/reg.h>
 #ifdef CONFIG_WII_AVE_RVL
 #include <linux/i2c.h>
@@ -506,6 +511,7 @@ static struct vifb_rgb_buffer *vifb_rgb_alloc(struct device *dev, size_t size)
  */
 struct vi_ctl {
 	struct mutex mode_lock;
+	bool xfb_pool;			/* device has a MEM2 CMA pool for XFBs */
 	bool irq_requested;
 	bool interrupts_enabled;
 	bool resume_interrupts;
@@ -2842,6 +2848,40 @@ static void vifb_clear_all(struct fb_info *info)
 	}
 }
 
+/*
+ * XFBs come from the device's MEM2 CMA pool.  If that fails the DMA layer
+ * silently falls back to normal RAM, which may be MEM1: such a buffer holds
+ * off Hollywood clock switching for as long as it exists.
+ */
+static bool vifb_xfb_in_pool(struct vi_ctl *ctl, dma_addr_t dma)
+{
+	struct cma *cma = dev_get_cma_area(ctl->dev);
+
+	return cma && dma >= cma_get_base(cma) &&
+	       dma - cma_get_base(cma) < cma_get_size(cma);
+}
+
+static void *vifb_xfb_alloc(struct vi_ctl *ctl, size_t size, dma_addr_t *dma)
+{
+	void *cpu = dma_alloc_coherent(ctl->dev, size, dma, GFP_KERNEL);
+
+	if (cpu && ctl->xfb_pool && !vifb_xfb_in_pool(ctl, *dma)) {
+		dev_warn(ctl->dev, "XFB pool exhausted, clock switching inhibited\n");
+		wii_pm_clk_inhibit_get();
+	}
+	return cpu;
+}
+
+static void vifb_xfb_free(struct vi_ctl *ctl, size_t size, void *cpu,
+			  dma_addr_t dma)
+{
+	bool inhibited = ctl->xfb_pool && !vifb_xfb_in_pool(ctl, dma);
+
+	dma_free_coherent(ctl->dev, size, cpu, dma);
+	if (inhibited)
+		wii_pm_clk_inhibit_put();
+}
+
 /* Called with fbdev/console serialization; mode_lock also excludes file I/O. */
 static int vifb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 {
@@ -2916,8 +2956,7 @@ static int vifb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 				new_dma[i] = old_dma[i];
 				continue;
 			}
-			new_xfb[i] = dma_alloc_coherent(ctl->dev, new_size,
-							&new_dma[i], GFP_KERNEL);
+			new_xfb[i] = vifb_xfb_alloc(ctl, new_size, &new_dma[i]);
 			if (!new_xfb[i]) {
 				dev_err(ctl->dev, "unable to allocate %zu byte XFB %u\n",
 					new_size, i);
@@ -3003,8 +3042,8 @@ committed:
 	if (resized) {
 		for (i = 0; i < old_pages; i++)
 			if (old_xfb[i] != ctl->xfb[i])
-				dma_free_coherent(ctl->dev, old_size,
-						  old_xfb[i], old_dma[i]);
+				vifb_xfb_free(ctl, old_size, old_xfb[i],
+					      old_dma[i]);
 		kref_put(&old_rgb->ref, vifb_rgb_release);
 	}
 	goto out;
@@ -3032,8 +3071,7 @@ restore:
 		kref_put(&new_rgb->ref, vifb_rgb_release);
 	for (i = 0; i < VIFB_MAX_PAGES; i++)
 		if (new_xfb[i] && new_xfb[i] != old_xfb[i])
-			dma_free_coherent(ctl->dev, new_size, new_xfb[i],
-					  new_dma[i]);
+			vifb_xfb_free(ctl, new_size, new_xfb[i], new_dma[i]);
 out:
 	vi_enable_interrupts(ctl, enabled);
 	mutex_unlock(&ctl->mode_lock);
@@ -3559,11 +3597,12 @@ static int vifb_of_probe(struct platform_device *odev)
 	ctl->xfb_stride = ctl->mode->width * TV_BYTES_PER_PIXEL;
 	ctl->xfb_size = ctl->xfb_stride * ctl->mode->height;
 	ctl->pages = 1;
-	ctl->xfb[0] = dma_alloc_coherent(dev, ctl->xfb_size, &ctl->xfb_dma[0],
-					 GFP_KERNEL);
+	/* No memory-region (GameCube): keep allocating from normal RAM. */
+	ctl->xfb_pool = !of_reserved_mem_device_init(dev);
+	ctl->xfb[0] = vifb_xfb_alloc(ctl, ctl->xfb_size, &ctl->xfb_dma[0]);
 	if (!ctl->xfb[0]) {
 		error = -ENOMEM;
-		goto err_release_info;
+		goto err_release_pool;
 	}
 
 	ctl->rgb_fb_size = ctl->mode->width * ctl->mode->height * sizeof(u16);
@@ -3668,7 +3707,10 @@ err_free_indirect_map:
 err_free_rgb_fb:
 	kref_put(&ctl->rgb_buffer->ref, vifb_rgb_release);
 err_free_xfb:
-	dma_free_coherent(dev, ctl->xfb_size, ctl->xfb[0], ctl->xfb_dma[0]);
+	vifb_xfb_free(ctl, ctl->xfb_size, ctl->xfb[0], ctl->xfb_dma[0]);
+err_release_pool:
+	if (ctl->xfb_pool)
+		of_reserved_mem_device_release(dev);
 err_release_info:
 	framebuffer_release(info);
 	return error;
@@ -3699,8 +3741,9 @@ static void vifb_of_remove(struct platform_device *odev)
 	kref_put(&ctl->rgb_buffer->ref, vifb_rgb_release);
 
 	for (i = 0; i < ctl->pages; i++)
-		dma_free_coherent(&odev->dev, ctl->xfb_size, ctl->xfb[i],
-				  ctl->xfb_dma[i]);
+		vifb_xfb_free(ctl, ctl->xfb_size, ctl->xfb[i], ctl->xfb_dma[i]);
+	if (ctl->xfb_pool)
+		of_reserved_mem_device_release(&odev->dev);
 
 	dev_set_drvdata(&odev->dev, NULL);
 
