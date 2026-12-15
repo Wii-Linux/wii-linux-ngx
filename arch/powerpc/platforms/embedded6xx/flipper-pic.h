@@ -16,5 +16,8 @@ void __init flipper_pic_probe(void);
 void flipper_quiesce(void);
 void flipper_platform_reset(void);
 int flipper_is_reset_button_pressed(void);
+/* save and restore the interrupt mask around something that resets the CPU */
+int flipper_pic_suspend(void *data);
+void flipper_pic_resume(void *data);
 
 #endif

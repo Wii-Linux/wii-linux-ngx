@@ -13,5 +13,7 @@
 extern unsigned int hlwd_pic_get_irq(void);
 void __init hlwd_pic_probe(void);
 extern void hlwd_quiesce(void);
+int hlwd_pic_suspend(void *data);
+void hlwd_pic_resume(void *data);
 
 #endif
