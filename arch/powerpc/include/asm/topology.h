@@ -184,5 +184,23 @@ static inline bool topology_is_core_online(unsigned int cpu)
 }
 #endif
 
+#ifdef CONFIG_CPU_FREQ
+/* only set by drivers that need the scheduler to know the current frequency */
+extern unsigned int ppc_freq_ref;
+extern unsigned long ppc_freq_scale;
+
+#define arch_scale_freq_ref(cpu) ppc_freq_ref
+#define arch_scale_freq_capacity(cpu) ppc_freq_scale
+
+static __always_inline
+void arch_set_freq_scale(const struct cpumask *cpus, unsigned long cur_freq,
+			 unsigned long max_freq)
+{
+	if (max_freq)
+		ppc_freq_scale = (cur_freq << 10) / max_freq;
+}
+#define arch_set_freq_scale arch_set_freq_scale
+#endif
+
 #endif /* __KERNEL__ */
 #endif	/* _ASM_POWERPC_TOPOLOGY_H */
