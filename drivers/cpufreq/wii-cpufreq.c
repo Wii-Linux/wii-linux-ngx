@@ -19,6 +19,7 @@
 #include <linux/time64.h>
 #include <linux/workqueue.h>
 
+#include <asm/topology.h>
 #include <asm/wii-pm.h>
 
 /* the core runs at this multiple of the system clock */
@@ -113,6 +114,9 @@ static int wii_cpufreq_probe(struct platform_device *pdev)
 
 	wii_freqs[IDX_STOCK].frequency = wii_hz_to_khz(caps.stock_hz);
 	wii_freqs[IDX_LOW].frequency = wii_hz_to_khz(caps.low_hz);
+
+	/* utilization is measured in time, so the scheduler has to scale it */
+	ppc_freq_ref = wii_freqs[IDX_STOCK].frequency;
 
 	return cpufreq_register_driver(&wii_cpufreq_driver);
 }

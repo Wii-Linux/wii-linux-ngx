@@ -114,6 +114,11 @@ EXPORT_SYMBOL(decrementer_clockevent);
  * with the usual comparison, no need for a separate test for stopped.
  */
 #define DEC_CLOCKEVENT_STOPPED ~0ULL
+#ifdef CONFIG_CPU_FREQ
+unsigned int ppc_freq_ref;
+unsigned long ppc_freq_scale = 1024;
+#endif
+
 DEFINE_PER_CPU(u64, decrementers_next_tb) = DEC_CLOCKEVENT_STOPPED;
 EXPORT_SYMBOL_GPL(decrementers_next_tb);
 static DEFINE_PER_CPU(struct clock_event_device, decrementers);
