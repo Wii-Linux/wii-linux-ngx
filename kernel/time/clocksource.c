@@ -1404,6 +1404,22 @@ int clocksource_unregister(struct clocksource *cs)
 }
 EXPORT_SYMBOL(clocksource_unregister);
 
+/**
+ * clocksource_set_rating - change the rating of a registered clocksource
+ * @cs:		clocksource to be changed
+ * @rating:	new rating
+ */
+void clocksource_set_rating(struct clocksource *cs, int rating)
+{
+	mutex_lock(&clocksource_mutex);
+	list_del(&cs->list);
+	cs->rating = rating;
+	clocksource_enqueue(cs);
+	clocksource_select();
+	mutex_unlock(&clocksource_mutex);
+}
+EXPORT_SYMBOL_GPL(clocksource_set_rating);
+
 #ifdef CONFIG_SYSFS
 /**
  * current_clocksource_show - sysfs interface for current clocksource
