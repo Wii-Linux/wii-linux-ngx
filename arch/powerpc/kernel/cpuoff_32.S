@@ -43,7 +43,8 @@
 #define SL_DBAT0	0x60	/* 8 pairs of 8 bytes */
 #define SL_IBAT0	0xa0	/* 8 pairs of 8 bytes */
 #define SL_R12		0xe0	/* r12 to r31 */
-#define SL_SIZE		(SL_R12 + 80)
+#define SL_WPAR		(SL_R12 + 80)
+#define SL_SIZE		(SL_WPAR + 8)
 
 #define SPRN_GQR0	912
 
@@ -313,9 +314,11 @@ BEGIN_FTR_SECTION
 	stw	r4,SL_L2CR(r11)
 END_FTR_SECTION_IFSET(CPU_FTR_L2CR)
 BEGIN_FTR_SECTION
-	/* Gekko / 750CL-style paired singles: HID2, HID4 (750CL only), GQRs */
+	/* Gekko / 750CL-style paired singles: HID2, HID4 (750CL only), GQRs; and the write-gather pipe address */
 	mfspr	r4,SPRN_HID2_GEKKO
 	stw	r4,SL_HID2(r11)
+	mfspr	r4,SPRN_WPAR_GEKKO
+	stw	r4,SL_WPAR(r11)
 	mfpvr	r4
 	rlwinm	r4,r4,0,16,19
 	cmpwi	r4,0x7000
@@ -424,6 +427,8 @@ BEGIN_FTR_SECTION
 	mtspr	SPRN_HID2_GEKKO,r4	/* PSE off while HID4 is changed */
 	sync
 	isync
+	lwz	r4,SL_WPAR(r11)
+	mtspr	SPRN_WPAR_GEKKO,r4
 	mfpvr	r4
 	rlwinm	r4,r4,0,16,19
 	cmpwi	r4,0x7000
