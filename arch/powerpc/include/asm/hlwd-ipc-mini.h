@@ -31,6 +31,7 @@
 #define IPC_MINI_CODE_PM_SUPP       0x00800000
 #define IPC_MINI_CODE_PM_SUSPEND    0x00800001
 #define IPC_MINI_CODE_PM_IS_MEM1MAP_LOADED 0x00800003
+#define IPC_MINI_CODE_PM_CLK_SWITCH 0x00800004 /* firmware 1.6 */
 
 #define IPC_MINI_PM_MAGIC           0x574c6e78 /* ASCII 'WLnx' */
 
@@ -48,6 +49,24 @@
 #define IPC_MINI_PM_OPT_CLR_NORESET BIT(3)
 #define IPC_MINI_PM_OPT_DOWNCLOCK   BIT(4)  /* idle at the loaded MEM1 map's clock; fails without one */
 #define IPC_MINI_PM_OPT_KEEP_VI     BIT(5)  /* don't reset VI while idle, so the AVE can turn the output off */
+#define IPC_MINI_PM_OPT_NO_VERIFY   BIT(6)  /* don't hash MEM1 before and after */
+
+/*
+ * IPC_MINI_CODE_PM_CLK_SWITCH (firmware 1.6): change the system clock with
+ * only Broadway held, then restart it at the resume address.
+ * Request args: options (not shifted, IPC_MINI_PM_OPT_*), resume address,
+ *   FX divider (IPC_MINI_PM_DIV_*, 0 = the stock clock), recovery map (0).
+ * Reply args: result (IPC_MINI_PM_SWITCHED if it went through), MEM1 words
+ *   fixed, uncorrectable, microseconds Broadway was held, the new system
+ *   clock in Hz.
+ */
+#define IPC_MINI_PM_SWITCHED        BIT(31)
+#define IPC_MINI_PM_DIV_STOCK       0
+#define IPC_MINI_PM_DIV_162MHZ      0x0c
+#define IPC_MINI_PM_DIV_121MHZ      0x10
+#define IPC_MINI_PM_DIV_101MHZ      0x14
+#define IPC_MINI_PM_DIV_81MHZ       0x18
+#define IPC_MINI_PM_DIV_54MHZ       0x24
 
 
 /*
