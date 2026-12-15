@@ -74,9 +74,10 @@ static bool usb_wake_supported;
 static u16 cur_ver_major, cur_ver_minor;
 
 struct wii_pm_req {
+	const char *name;
+	u32 code;
 	u32 tag;
-	u32 wake_events;
-	u32 options;
+	u32 args[4];
 	u32 __iomem *kick;	/* doorbell */
 	u32 kick_val;
 	u32 wait_tb;		/* how long to wait for it to work, in timebase ticks */
@@ -133,16 +134,15 @@ static int wii_pm_query(void)
 #ifdef CONFIG_SUSPEND
 /*
  * Runs with caches on and interrupts off.  Queues the request, but does not
- * tell Starlet about it yet; that is the doorbell write wii_pm_final() does
- * once the caches are off.
+ * tell Starlet about it yet; that is the doorbell write wii_pm_suspend_final()
+ * does once the caches are off.
  */
 static int wii_pm_suspend_prepare(void *arg)
 {
 	struct wii_pm_req *r = arg;
 
-	return ipc_post_mini_nokick(IPC_MINI_CODE_PM_SUSPEND, r->tag, 4,
-				    r->wake_events, 3, r->options << 16,
-				    (u32)ppc_cpuoff_resume_phys());
+	return ipc_post_mini_nokick(r->code, r->tag, 4, r->args[0], r->args[1],
+				    r->args[2], r->args[3]);
 }
 
 /*
@@ -164,17 +164,73 @@ static int wii_pm_suspend_final(void *arg)
 	return -ETIMEDOUT;
 }
 
+/*
+ * Have Starlet take Broadway down for @r, and restart it afterwards.  With
+ * interrupts off.  @resumed says whether it came back, which can be so even
+ * when there is an error, if the reply never came.
+ */
+static int wii_pm_cpuoff(struct wii_pm_req *r, struct ipc_request_mini *reply,
+			 bool *resumed)
+{
+	void __iomem *aipprot;
+	int ret;
+
+	*resumed = false;
+
+	aipprot = ioremap(HW_AIPPROT, 4);
+	if (!aipprot)
+		return -ENODEV;
+
+	r->kick = ipc_kick_reg_mini(&r->kick_val);
+	if (!r->kick) {
+		ret = -ENODEV;
+		goto out;
+	}
+	r->wait_tb = (u32)tb_ticks_per_usec * PM_ENTER_WAIT_MS * 1000;
+
+	r->tag = ipc_get_tag_mini();
+	ret = ppc_cpuoff_enter(wii_pm_suspend_prepare, wii_pm_suspend_final, r);
+	/* re-enable ENAHBIOPI */
+	out_be32(aipprot, in_be32(aipprot) | AIPPROT_ENAHBIOPI);
+	if (ret) {
+		pr_err("%s failed: %d\n", r->name, ret);
+		/* might have an answer waiting */
+		if (ret == -ETIMEDOUT &&
+		    !ipc_receive_tagged_mini(reply, r->code, r->tag, 10, 1))
+			ipc_put_tag_mini();
+		goto out;
+	}
+	*resumed = true;
+
+	/* we're back, the answer is waiting */
+	ret = ipc_receive_tagged_mini(reply, r->code, r->tag, 3, 3);
+	if (ret) {
+		pr_err("no answer from Starlet after resume: %d\n", ret);
+		goto out;
+	}
+	ipc_put_tag_mini();
+
+out:
+	iounmap(aipprot);
+	return ret;
+}
+
 static int wii_pm_suspend_enter(suspend_state_t state)
 {
 	struct ipc_request_mini reply;
 	struct wii_pm_req r = {
-		.wake_events = IPC_MINI_PM_WAKE_POWER,
-		.options = IPC_MINI_PM_OPT_KEEP_VI |
-			   (fan_on_suspend ? IPC_MINI_PM_OPT_KEEP_FAN : 0) |
-			   (downclock_supported ? IPC_MINI_PM_OPT_DOWNCLOCK : 0),
+		.name = "suspend",
+		.code = IPC_MINI_CODE_PM_SUSPEND,
+		.args = {
+			IPC_MINI_PM_WAKE_POWER,
+			3,
+			(IPC_MINI_PM_OPT_KEEP_VI |
+			 (fan_on_suspend ? IPC_MINI_PM_OPT_KEEP_FAN : 0) |
+			 (downclock_supported ? IPC_MINI_PM_OPT_DOWNCLOCK : 0)) << 16,
+			(u32)ppc_cpuoff_resume_phys(),
+		},
 	};
-	u32 code = IPC_MINI_CODE_PM_SUSPEND;
-	void __iomem *aipprot;
+	bool resumed;
 	int ret;
 
 	/* we only support mem anyways */
@@ -182,39 +238,11 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 
 	/* USB devices only wake us if userspace has enabled their power/wakeup */
 	if (usb_wake_supported)
-		r.wake_events |= IPC_MINI_PM_WAKE_USB;
+		r.args[0] |= IPC_MINI_PM_WAKE_USB;
 
-	aipprot = ioremap(HW_AIPPROT, 4);
-	if (!aipprot)
-		return -ENODEV;
-
-	r.kick = ipc_kick_reg_mini(&r.kick_val);
-	if (!r.kick) {
-		ret = -ENODEV;
-		goto out;
-	}
-	r.wait_tb = (u32)tb_ticks_per_usec * PM_ENTER_WAIT_MS * 1000;
-
-	r.tag = ipc_get_tag_mini();
-	ret = ppc_cpuoff_enter(wii_pm_suspend_prepare, wii_pm_suspend_final, &r);
-	/* re-enable ENAHBIOPI */
-	out_be32(aipprot, in_be32(aipprot) | AIPPROT_ENAHBIOPI);
-	if (ret) {
-		pr_err("suspend failed: %d\n", ret);
-		/* might have an answer waiting */
-		if (ret == -ETIMEDOUT &&
-		    !ipc_receive_tagged_mini(&reply, code, r.tag, 10, 1))
-			ipc_put_tag_mini();
-		goto out;
-	}
-
-	/* we're back, the answer is waiting */
-	ret = ipc_receive_tagged_mini(&reply, code, r.tag, 3, 3);
-	if (ret) {
-		pr_err("no answer from Starlet after resume: %d\n", ret);
-		goto out;
-	}
-	ipc_put_tag_mini();
+	ret = wii_pm_cpuoff(&r, &reply, &resumed);
+	if (ret)
+		return ret;
 
 	switch (reply.args[0]) {
 	case IPC_MINI_PM_WAKE_POWER:
@@ -231,8 +259,7 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 	default:
 		if (!reply.args[0] || (int)reply.args[0] < 0) {
 			pr_err("MINI refused to suspend (%08x)\n", reply.args[0]);
-			ret = -EINVAL;
-			goto out;
+			return -EINVAL;
 		}
 		else
 			pr_warn("unknown wake reason: %08x\n", reply.args[0]);
@@ -242,9 +269,7 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 		pr_info("MEM1 repaired after downclocked suspend: %u fixed, %u uncorrectable\n",
 			reply.args[1], reply.args[2]);
 
-out:
-	iounmap(aipprot);
-	return ret;
+	return 0;
 }
 
 static const struct platform_suspend_ops wii_pm_suspend_ops = {
