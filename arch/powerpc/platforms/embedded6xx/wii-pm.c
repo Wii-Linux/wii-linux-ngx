@@ -11,14 +11,19 @@
  * request.  That address is the PowerPC cpuoff resume code, which restores
  * everything that Linux expects, and execution continues as if the suspend
  * call just returned.
+ *
+ * Changing the system clock live works the same way, except that only
+ * Broadway is held, and it is restarted right away at the new clock.
  */
 
 #define pr_fmt(fmt)	"wii-pm: " fmt
 
+#include <linux/atomic.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/platform_device.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
 
@@ -27,6 +32,11 @@
 #include <asm/hlwd-ipc-mini.h>
 #include <asm/machdep.h>
 #include <asm/time.h>
+#include <asm/wii-pm.h>
+
+#include "flipper-pic.h"
+#include "hlwd-pic.h"
+#include "wii-rtcphase.h"
 
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX	"wii_pm."
@@ -41,6 +51,11 @@ static bool fan_on_suspend = true;
 module_param(fan_on_suspend, bool, 0644);
 MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default: Y)");
 
+/* MINI hashes MEM1 either side of a clock switch, and panics if it changed */
+static bool verify_mem1;
+module_param(verify_mem1, bool, 0644);
+MODULE_PARM_DESC(verify_mem1, "Have MINI verify MEM1 around a clock switch (default: N)");
+
 /* how long to wait for Starlet to take us down once it has the request */
 #define PM_ENTER_WAIT_MS	5000
 
@@ -51,9 +66,17 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
  * yet-unsupported minor revision, but not on a yet-unsupported major revision.
  */
 #define PM_MAX_SUPPORTED_VER_MAJOR 1
-#define PM_MAX_SUPPORTED_VER_MINOR 5
+#define PM_MAX_SUPPORTED_VER_MINOR 6
 /* first minor version that knows IPC_MINI_PM_WAKE_USB */
 #define PM_USB_WAKE_VER_MINOR 5
+/* first minor version that knows IPC_MINI_CODE_PM_CLK_SWITCH */
+#define PM_CLK_SWITCH_VER_MINOR 6
+
+#define PM_STOCK_SYSCLK_HZ	243000000
+/* the timebase runs at a quarter of the system clock */
+#define PM_SYSCLK_TO_TB(hz)	((hz) / 4)
+/* what MINI's estimate of the time a clock switch takes can be at most */
+#define PM_CLK_LOST_MAX_US	5000000
 
 #define HW_AIPPROT 0x0d800070
 /*
@@ -71,7 +94,11 @@ MODULE_PARM_DESC(fan_on_suspend, "Keep the fan running while suspended (default:
 static bool pm_supported;
 static bool downclock_supported;
 static bool usb_wake_supported;
+static bool clk_switch_supported;
 static u16 cur_ver_major, cur_ver_minor;
+/* the clock now, 0 for stock */
+static u32 cur_fxdiv;
+static atomic_t clk_inhibit = ATOMIC_INIT(0);
 
 struct wii_pm_req {
 	const char *name;
@@ -82,6 +109,20 @@ struct wii_pm_req {
 	u32 kick_val;
 	u32 wait_tb;		/* how long to wait for it to work, in timebase ticks */
 };
+
+/* the system clock that an FX divider gives, 0 if it isn't one */
+static u32 wii_pm_fxdiv_hz(u32 fxdiv)
+{
+	switch (fxdiv) {
+	case IPC_MINI_PM_DIV_STOCK: return PM_STOCK_SYSCLK_HZ;
+	case IPC_MINI_PM_DIV_162MHZ: return 162000000;
+	case IPC_MINI_PM_DIV_121MHZ: return 121500000;
+	case IPC_MINI_PM_DIV_101MHZ: return 101250000;
+	case IPC_MINI_PM_DIV_81MHZ: return 81000000;
+	case IPC_MINI_PM_DIV_54MHZ: return 54000000;
+	default: return 0;
+	}
+}
 
 static int wii_pm_query(void)
 {
@@ -119,19 +160,23 @@ static int wii_pm_query(void)
 
 	/* downclocking needs a MEM1 map, loaded by the bootloader, to repair MEM1 */
 	ret = ipc_exchange_mini(&req, IPC_MINI_CODE_PM_IS_MEM1MAP_LOADED, 3, 1, 0);
-	if (ret || !req.args[0])
+	if (ret || !req.args[0]) {
 		pr_warn("no MEM1 map has been loaded, downclocking while suspended is not available\n");
-	else
+	} else
 		downclock_supported = true;
 
 	usb_wake_supported = cur_ver_minor >= PM_USB_WAKE_VER_MINOR;
 	if (!usb_wake_supported)
 		pr_warn("this MINI version has no USB wakeup support\n");
 
+	/* MEM1 is fine at the one other clock, so no MEM1 map is needed */
+	clk_switch_supported = cur_ver_minor >= PM_CLK_SWITCH_VER_MINOR;
+	if (!clk_switch_supported)
+		pr_warn("changing the system clock is not available\n");
+
 	return 0;
 }
 
-#ifdef CONFIG_SUSPEND
 /*
  * Runs with caches on and interrupts off.  Queues the request, but does not
  * tell Starlet about it yet; that is the doorbell write wii_pm_suspend_final()
@@ -215,6 +260,7 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_SUSPEND
 static int wii_pm_suspend_enter(suspend_state_t state)
 {
 	struct ipc_request_mini reply;
@@ -235,6 +281,12 @@ static int wii_pm_suspend_enter(suspend_state_t state)
 
 	/* we only support mem anyways */
 	(void)state;
+
+	/* the cpufreq driver puts it back to normal first */
+	if (cur_fxdiv) {
+		pr_err("not suspending, the system clock isn't the stock one\n");
+		return -EBUSY;
+	}
 
 	/* USB devices only wake us if userspace has enabled their power/wakeup */
 	if (usb_wake_supported)
@@ -278,6 +330,125 @@ static const struct platform_suspend_ops wii_pm_suspend_ops = {
 };
 #endif
 
+bool wii_pm_clk_caps(struct wii_pm_clk_caps *caps)
+{
+	if (!clk_switch_supported)
+		return false;
+
+	caps->stock_hz = PM_STOCK_SYSCLK_HZ;
+	caps->low_fxdiv = IPC_MINI_PM_DIV_162MHZ;
+	caps->low_hz = wii_pm_fxdiv_hz(IPC_MINI_PM_DIV_162MHZ);
+	return true;
+}
+EXPORT_SYMBOL_GPL(wii_pm_clk_caps);
+
+u32 wii_pm_clk_hz(void)
+{
+	return wii_pm_fxdiv_hz(cur_fxdiv);
+}
+EXPORT_SYMBOL_GPL(wii_pm_clk_hz);
+
+void wii_pm_clk_inhibit_get(void)
+{
+	atomic_inc(&clk_inhibit);
+}
+EXPORT_SYMBOL_GPL(wii_pm_clk_inhibit_get);
+
+void wii_pm_clk_inhibit_put(void)
+{
+	atomic_dec(&clk_inhibit);
+}
+EXPORT_SYMBOL_GPL(wii_pm_clk_inhibit_put);
+
+int wii_pm_clk_switch(u32 fxdiv)
+{
+	struct ipc_request_mini reply = { };
+	struct wii_pm_req r = {
+		.name = "clock switch",
+		.code = IPC_MINI_CODE_PM_CLK_SWITCH,
+		.args = {
+			IPC_MINI_PM_OPT_KEEP_VI | IPC_MINI_PM_OPT_KEEP_FAN |
+			(verify_mem1 ? 0 : IPC_MINI_PM_OPT_NO_VERIFY),
+			(u32)ppc_cpuoff_resume_phys(),
+			fxdiv,
+			0,
+		},
+	};
+	u64 lost_ns = 0;
+	unsigned long flags;
+	bool resumed, switched = false;
+	u32 hz;
+	int ret;
+
+	if (!clk_switch_supported)
+		return -ENODEV;
+	if (fxdiv && fxdiv != IPC_MINI_PM_DIV_162MHZ)
+		return -EINVAL;
+	if (fxdiv == cur_fxdiv)
+		return 0;
+	if (atomic_read(&clk_inhibit)) {
+		pr_warn("not changing the system clock, something needs MEM1 left alone\n");
+		return -EBUSY;
+	}
+
+	hz = wii_pm_fxdiv_hz(fxdiv);
+
+	wii_rtcphase_flush();
+
+	/* the timekeeping has to be using the new rate before it applies */
+	ret = ppc_tb_rate_prepare(PM_SYSCLK_TO_TB(hz));
+	if (ret)
+		return ret;
+
+	wii_rtcphase_before();
+
+	local_irq_save(flags);
+	/* Broadway's reset takes the interrupt masks with it */
+	flipper_pic_suspend(NULL);
+	hlwd_pic_suspend(NULL);
+
+	ret = wii_pm_cpuoff(&r, &reply, &resumed);
+	if (resumed) {
+		hlwd_pic_resume(NULL);
+		flipper_pic_resume(NULL);
+
+		/* without a reply, it must have happened, the time it took not being known */
+		switched = ret || (reply.args[0] & IPC_MINI_PM_SWITCHED);
+		if (!ret) {
+			lost_ns = min_t(u64, reply.args[3], PM_CLK_LOST_MAX_US) * 1000;
+			if (reply.args[4] != hz)
+				pr_warn("MINI says the system clock is now %u Hz, expected %u\n",
+					reply.args[4], hz);
+			if (reply.args[1] || reply.args[2])
+				pr_info("MEM1 repaired: %u fixed, %u uncorrectable\n",
+					reply.args[1], reply.args[2]);
+		}
+
+		if (switched)
+			ppc_tb_rate_commit(lost_ns);
+		else
+			/* Broadway was restarted, but the clock is as it was */
+			ppc_tb_advance(lost_ns);
+	}
+	local_irq_restore(flags);
+
+	if (switched) {
+		ppc_tb_rate_finish();
+		cur_fxdiv = fxdiv;
+		wii_rtcphase_correct(lost_ns);
+		pr_info("system clock is now %u MHz\n", hz / 1000000);
+		return ret;
+	}
+
+	ppc_tb_rate_abort();
+	if (!ret) {
+		pr_err("MINI refused to switch the clock (%08x)\n", reply.args[0]);
+		ret = -EIO;
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wii_pm_clk_switch);
+
 static int __init wii_pm_init(void)
 {
 	if (!machine_is(wii))
@@ -291,6 +462,17 @@ static int __init wii_pm_init(void)
 	suspend_set_ops(&wii_pm_suspend_ops);
 #endif
 	pr_info("suspend to RAM available\n");
+
+	if (clk_switch_supported && IS_ENABLED(CONFIG_WII_CPUFREQ)) {
+		/* so that switching only has to change which one is preferred */
+		if (ppc_tb_rate_add(PM_SYSCLK_TO_TB(wii_pm_fxdiv_hz(0))) ||
+		    ppc_tb_rate_add(PM_SYSCLK_TO_TB(wii_pm_fxdiv_hz(IPC_MINI_PM_DIV_162MHZ)))) {
+			pr_err("can't set up timekeeping for clock switching\n");
+			return 0;
+		}
+		wii_rtcphase_start();
+		platform_device_register_simple("wii-cpufreq", -1, NULL, 0);
+	}
 	return 0;
 }
 /* needs the IPC driver to be up */
