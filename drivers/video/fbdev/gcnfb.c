@@ -36,6 +36,7 @@
 
 #include <linux/cma.h>
 #include <linux/completion.h>
+#include <linux/cpufreq.h>
 #include <linux/console.h>
 #include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
@@ -512,6 +513,10 @@ static struct vifb_rgb_buffer *vifb_rgb_alloc(struct device *dev, size_t size)
 struct vi_ctl {
 	struct mutex mode_lock;
 	bool xfb_pool;			/* device has a MEM2 CMA pool for XFBs */
+	struct notifier_block cpufreq_nb;
+	bool cpufreq_registered;
+	bool cpufreq_held;		/* mode_lock held across a transition */
+	bool cpufreq_irq_enabled;
 	bool irq_requested;
 	bool interrupts_enabled;
 	bool resume_interrupts;
@@ -1460,7 +1465,11 @@ static void vi_enable_interrupts(struct vi_ctl *ctl, int enable)
 #define GX_FIFO_SIZE			4096
 #define GX_FIFO_HIWAT(size)		((size) - 32)
 #define GX_FIFO_LOWAT(size)		(((size) >> 1) & ~0x1f)
-#define GX_COPY_TIMEOUT_US		5000
+/*
+ * Only detects a wedged GX, so keep it well above the worst-case copy time:
+ * copies take about 1.5x longer at the 162 MHz system clock than at 243 MHz.
+ */
+#define GX_COPY_TIMEOUT_US		20000
 #define GX_POLL_INTERVAL_US		50
 
 static void gx_ppcsync(void)
@@ -2023,11 +2032,30 @@ static void gx_configure_mode(struct vi_ctl *ctl)
 	gx_setup_indirect_renderer(ctl);
 }
 
+/*
+ * GX derives two pipeline clock values from the bus clock, which changes with
+ * the live clock switch.
+ */
+static void gx_set_bus_clock(struct vi_ctl *ctl)
+{
+	u32 bus_clock = wii_pm_clk_hz();
+	u32 clock_div;
+
+	if (!bus_clock) {
+		bus_clock = 243000000;
+		of_property_read_u32(ctl->dev->of_node->parent,
+				     "clock-frequency", &bus_clock);
+	}
+	clock_div = bus_clock / 500;
+	gx_bp_set_reg(ctl, BP_REG_BUS_CLOCK1 |
+		      (clock_div >> 11) | 0x0400);
+	clock_div /= 4224;
+	gx_bp_set_reg(ctl, BP_REG_BUS_CLOCK0 | clock_div | 0x0200);
+}
+
 static int gx_init_hw(struct vi_ctl *ctl)
 {
 	u32 fifo_base, fifo_end, fifo_hiwat, fifo_lowat;
-	u32 bus_clock = 243000000;
-	u32 clock_div;
 	u16 tmp;
 	int error, n;
 
@@ -2101,13 +2129,7 @@ static int gx_init_hw(struct vi_ctl *ctl)
 	 * consume commands while an incorrectly clocked raster pipeline fails
 	 * to produce pixels.
 	 */
-	of_property_read_u32(ctl->dev->of_node->parent, "clock-frequency",
-			     &bus_clock);
-	clock_div = bus_clock / 500;
-	gx_bp_set_reg(ctl, BP_REG_BUS_CLOCK1 |
-		      (clock_div >> 11) | 0x0400);
-	clock_div /= 4224;
-	gx_bp_set_reg(ctl, BP_REG_BUS_CLOCK0 | clock_div | 0x0200);
+	gx_set_bus_clock(ctl);
 	gx_bp_set_reg(ctl, BP_REG_CONSTANT_ALPHA);
 	gx_bp_set_reg(ctl, BP_REG_FIELD_MASK | 3);
 	gx_bp_set_reg(ctl, BP_REG_PE_CONTROL);
@@ -2880,6 +2902,36 @@ static void vifb_xfb_free(struct vi_ctl *ctl, size_t size, void *cpu,
 	dma_free_coherent(ctl->dev, size, cpu, dma);
 	if (inhibited)
 		wii_pm_clk_inhibit_put();
+}
+
+/*
+ * The Hollywood clock cannot change while GX is copying into the XFBs.
+ * mode_lock is held from PRECHANGE to POSTCHANGE; the VI IRQ thread is the
+ * only submitter, and synchronize_irq() waits for its in-flight copy (the
+ * PE-finish wait included) just like vifb_apply_mode().  VI keeps scanning
+ * the last XFB meanwhile.
+ */
+static int vifb_cpufreq_notify(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	struct vi_ctl *ctl = container_of(nb, struct vi_ctl, cpufreq_nb);
+
+	if (event == CPUFREQ_PRECHANGE) {
+		mutex_lock(&ctl->mode_lock);
+		ctl->cpufreq_held = true;
+		ctl->cpufreq_irq_enabled = ctl->interrupts_enabled;
+		vi_enable_interrupts(ctl, 0);
+		if (ctl->irq_requested)
+			synchronize_irq(ctl->irq);
+	} else if (event == CPUFREQ_POSTCHANGE && ctl->cpufreq_held) {
+		/* GX needs its clock-derived state, and its FIFO reader, set up again */
+		if (!READ_ONCE(ctl->gx_faulted) && gx_init_hw(ctl))
+			WRITE_ONCE(ctl->gx_faulted, true);
+		ctl->cpufreq_held = false;
+		vi_enable_interrupts(ctl, ctl->cpufreq_irq_enabled);
+		mutex_unlock(&ctl->mode_lock);
+	}
+	return NOTIFY_OK;
 }
 
 /* Called with fbdev/console serialization; mode_lock also excludes file I/O. */
@@ -3676,6 +3728,14 @@ static int vifb_of_probe(struct platform_device *odev)
 	error = register_framebuffer(info);
 	if (error)
 		goto err_pe_irq;
+	ctl->cpufreq_nb.notifier_call = vifb_cpufreq_notify;
+	error = cpufreq_register_notifier(&ctl->cpufreq_nb,
+					  CPUFREQ_TRANSITION_NOTIFIER);
+	if (error)
+		dev_warn(dev, "unable to register cpufreq notifier: %d\n",
+			 error);
+	else
+		ctl->cpufreq_registered = true;
 
 	pr_info("fb%d: %s frame buffer device (GX indirect RGB565)\n",
 		info->node, info->fix.id);
@@ -3727,6 +3787,9 @@ static void vifb_of_remove(struct platform_device *odev)
 
 	ctl = info->par;
 
+	if (ctl->cpufreq_registered)
+		cpufreq_unregister_notifier(&ctl->cpufreq_nb,
+					    CPUFREQ_TRANSITION_NOTIFIER);
 	vi_enable_interrupts(ctl, 0);
 	free_irq(ctl->irq, &odev->dev);
 	free_irq(ctl->pe_irq, &odev->dev);
