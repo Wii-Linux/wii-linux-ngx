@@ -100,12 +100,6 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
 	return get_tb();
 }
 
-static inline bool vdso_clocksource_ok(const struct vdso_clock *vc)
-{
-	return true;
-}
-#define vdso_clocksource_ok vdso_clocksource_ok
-
 #ifndef __powerpc64__
 static __always_inline u64 vdso_shift_ns(u64 ns, unsigned long shift)
 {
