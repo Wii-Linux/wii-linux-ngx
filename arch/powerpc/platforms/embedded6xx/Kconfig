@@ -73,6 +73,7 @@ config WII_PM
 	select HLWD_IPC
 	select PM
 	select PPC_CPUOFF_SUSPEND
+	select PPC_TB_RATE_CHANGE
 	default y
 	help
 	  Support power management functions on the Nintendo Wii by making use
