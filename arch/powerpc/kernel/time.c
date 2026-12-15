@@ -956,8 +956,8 @@ void secondary_cpu_time_init(void)
  * Divide a 128-bit dividend by a 32-bit divisor, leaving a 128 bit
  * result.
  */
-static __init void div128_by_32(u64 dividend_high, u64 dividend_low,
-				unsigned int divisor, struct div_result *dr)
+static void div128_by_32(u64 dividend_high, u64 dividend_low,
+			 unsigned int divisor, struct div_result *dr)
 {
 	unsigned long a, b, c, d;
 	unsigned long w, x, y, z;
@@ -984,13 +984,32 @@ static __init void div128_by_32(u64 dividend_high, u64 dividend_low,
 	dr->result_low  = ((u64)y << 32) + z;
 }
 
-/* This function is only called on the boot processor */
-void __init time_init(void)
+/*
+ * Compute scale factor for sched_clock.
+ * We compute 1e9 * 2^64 / tb_ticks_per_sec and interpret the 128-bit result
+ * as a 64.64 fixed-point number.  We then shift that number right until it
+ * is less than 1.0, giving us the scale factor and shift count to use in
+ * sched_clock().
+ */
+static void tb_set_ns_scale(void)
 {
 	struct div_result res;
 	u64 scale;
 	unsigned shift;
 
+	div128_by_32(1000000000, 0, tb_ticks_per_sec, &res);
+	scale = res.result_low;
+	for (shift = 0; res.result_high != 0; ++shift) {
+		scale = (scale >> 1) | (res.result_high << 63);
+		res.result_high >>= 1;
+	}
+	tb_to_ns_scale = scale;
+	tb_to_ns_shift = shift;
+}
+
+/* This function is only called on the boot processor */
+void __init time_init(void)
+{
 	/* Normal PowerPC with timebase register */
 	if (ppc_md.calibrate_decr)
 		ppc_md.calibrate_decr();
@@ -1006,24 +1025,7 @@ void __init time_init(void)
 	tb_ticks_per_sec = ppc_tb_freq;
 	tb_ticks_per_usec = ppc_tb_freq / 1000000;
 
-	/*
-	 * Compute scale factor for sched_clock.
-	 * The calibrate_decr() function has set tb_ticks_per_sec,
-	 * which is the timebase frequency.
-	 * We compute 1e9 * 2^64 / tb_ticks_per_sec and interpret
-	 * the 128-bit result as a 64.64 fixed-point number.
-	 * We then shift that number right until it is less than 1.0,
-	 * giving us the scale factor and shift count to use in
-	 * sched_clock().
-	 */
-	div128_by_32(1000000000, 0, tb_ticks_per_sec, &res);
-	scale = res.result_low;
-	for (shift = 0; res.result_high != 0; ++shift) {
-		scale = (scale >> 1) | (res.result_high << 63);
-		res.result_high >>= 1;
-	}
-	tb_to_ns_scale = scale;
-	tb_to_ns_shift = shift;
+	tb_set_ns_scale();
 	/* Save the current timebase to pretty up CONFIG_PRINTK_TIME */
 	boot_tb = get_tb();
 
