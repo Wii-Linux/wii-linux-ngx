@@ -5876,13 +5876,13 @@ update_cfs_rq_load_avg(u64 now, struct cfs_rq *cfs_rq)
 		raw_spin_unlock(&cfs_rq->removed.lock);
 
 		r = removed_load;
-		__update_sa(sa, load, -r, -r*divider);
+		__update_sa(sa, load, -r, -(u64)r*divider);
 
 		r = removed_util;
 		__update_sa(sa, util, -r, -r*divider);
 
 		r = removed_runnable;
-		__update_sa(sa, runnable, -r, -r*divider);
+		__update_sa(sa, runnable, -r, -(u64)r*divider);
 
 		/*
 		 * removed_runnable is the unweighted version of removed_load so we
