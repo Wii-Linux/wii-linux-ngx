@@ -409,6 +409,13 @@ config PPC_CPUOFF_SUSPEND
 	  and later restarted at a given physical address by some external
 	  means (firmware, SMC, etc), with RAM preserved.
 
+config PPC_TB_RATE_CHANGE
+	bool
+	depends on PPC32
+	help
+	  Support for the timebase frequency changing while the system runs,
+	  and the timebase stopping for a known amount of time while doing so.
+
 config ARCH_SUSPEND_POSSIBLE
 	def_bool y
 	depends on ADB_PMU || PPC_EFIKA || PPC_LITE5200 || PPC_83xx || \

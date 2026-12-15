@@ -56,6 +56,7 @@
 #include <linux/processor.h>
 #include <linux/mc146818rtc.h>
 #include <linux/platform_device.h>
+#include <linux/math64.h>
 
 #include <asm/trace.h>
 #include <asm/interrupt.h>
@@ -137,7 +138,7 @@ EXPORT_SYMBOL_GPL(rtc_lock);
 
 static u64 tb_to_ns_scale __read_mostly;
 static unsigned tb_to_ns_shift __read_mostly;
-static u64 boot_tb __ro_after_init;
+static u64 boot_tb;
 
 extern struct timezone sys_tz;
 static long timezone_offset;
@@ -1006,6 +1007,197 @@ static void tb_set_ns_scale(void)
 	tb_to_ns_scale = scale;
 	tb_to_ns_shift = shift;
 }
+
+#ifdef CONFIG_PPC_TB_RATE_CHANGE
+/*
+ * The timebase can change its rate while running (the Wii changes the SoC
+ * clock, which the timebase is derived from), and it is also stopped for a
+ * while when that happens.  The timekeeper only learns a new rate when it
+ * switches clocksource, which it does after accumulating time at the old rate,
+ * so the new clocksource has to be in use before the timebase changes:
+ *
+ * ppc_tb_rate_add(): register a clocksource for a rate that may be switched to,
+ *   without it being used.
+ * ppc_tb_rate_prepare(): make the one for the new rate, whose counter is the
+ *   timebase scaled to it, the preferred one, and let timekeeping switch to it.
+ *   Nothing is lost, and the old one stays registered.
+ * (the timebase changes rate, and the time it was stopped for is known)
+ * ppc_tb_rate_commit(): with interrupts off, write the timebase to be that
+ *   scaled counter plus the lost time.  The new clocksource now just reads
+ *   the timebase, and everything that is derived from the rate is updated.
+ * ppc_tb_rate_finish(): stop preferring the old clocksource.
+ * ppc_tb_rate_abort(): if the rate did not change after all, go back to the
+ *   old clocksource.
+ *
+ * The lost time counts as time that passed, like a long stall would.
+ * Single CPU only.
+ */
+#define TB_RATE_SHIFT	28
+
+struct tb_clocksource {
+	struct clocksource cs;
+	unsigned long hz;
+	u64 base_tb;		/* timebase when scaling started, which the scaled counter starts at too */
+	u32 mul;		/* hz / actual rate, TB_RATE_SHIFT fixed point */
+	bool scaled;
+	bool seen;		/* timekeeping has read it */
+};
+
+static struct tb_clocksource tb_pool[2];
+
+static struct {
+	struct clocksource *cur;	/* in use */
+	struct tb_clocksource *next;	/* being switched to */
+} tbrc = { .cur = &clocksource_timebase };
+
+static notrace u64 tb_scaled_read(struct clocksource *cs)
+{
+	struct tb_clocksource *t = container_of(cs, struct tb_clocksource, cs);
+
+	if (!t->scaled)
+		return get_tb();
+
+	t->seen = true;
+	return t->base_tb + mul_u64_u32_shr(get_tb() - t->base_tb, t->mul,
+					   TB_RATE_SHIFT);
+}
+
+static const struct clocksource tb_scaled_template = {
+	.name		= "timebase",
+	.flags		= CLOCK_SOURCE_IS_CONTINUOUS,
+	.mask		= CLOCKSOURCE_MASK(64),
+	.read		= tb_scaled_read,
+	.vdso_clock_mode = VDSO_CLOCKMODE_NONE,	/* until it is a plain timebase */
+};
+
+static void ppc_tb_freq_set(unsigned long hz)
+{
+	ppc_tb_freq = hz;
+	tb_ticks_per_jiffy = hz / HZ;
+	tb_ticks_per_sec = hz;
+	/* round up: a delay must never be shorter than asked for */
+	tb_ticks_per_usec = DIV_ROUND_UP(hz, 1000000);
+	loops_per_jiffy = tb_ticks_per_jiffy;
+	vdso_k_arch_data->tb_ticks_per_sec = hz;
+	tb_set_ns_scale();
+}
+
+/* one for each rate that can be switched to, registered ahead of time so that the switch is quick */
+int ppc_tb_rate_add(unsigned long hz)
+{
+	struct tb_clocksource *t;
+	int ret;
+
+	for (t = tb_pool; t->hz; t++)
+		if (t == &tb_pool[ARRAY_SIZE(tb_pool) - 1])
+			return -ENOSPC;
+
+	t->cs = tb_scaled_template;
+	t->cs.rating = 1;
+	t->hz = hz;
+
+	ret = clocksource_register_hz(&t->cs, hz);
+	if (ret)
+		t->hz = 0;
+	return ret;
+}
+
+int ppc_tb_rate_prepare(unsigned long new_hz)
+{
+	struct tb_clocksource *t;
+
+	if (num_online_cpus() > 1 || tbrc.next)
+		return -EBUSY;
+
+	for (t = tb_pool; t->hz != new_hz; t++)
+		if (t == &tb_pool[ARRAY_SIZE(tb_pool) - 1])
+			return -ENODEV;
+
+	t->base_tb = get_tb();
+	t->mul = div_u64((u64)new_hz << TB_RATE_SHIFT, ppc_tb_freq);
+	t->scaled = true;
+	t->seen = false;
+	t->cs.vdso_clock_mode = VDSO_CLOCKMODE_NONE;
+
+	/* ties go to the one already in use */
+	clocksource_set_rating(&t->cs, tbrc.cur->rating + 1);
+
+	/* a user's choice of clocksource could keep it from being picked */
+	ktime_get();
+	if (!t->seen) {
+		clocksource_set_rating(&t->cs, 1);
+		return -EBUSY;
+	}
+
+	tbrc.next = t;
+	return 0;
+}
+
+/* with interrupts off, and the timebase running at the new rate, from where it was saved */
+void ppc_tb_rate_commit(u64 lost_ns)
+{
+	struct clock_event_device *dec = this_cpu_ptr(&decrementers);
+	struct tb_clocksource *t = tbrc.next;
+	u64 tb, ns;
+
+	if (WARN_ON(!t))
+		return;
+
+	/* like across a suspend, sched_clock() doesn't count the time the CPU was stopped for */
+	ns = sched_clock();
+	tb = tb_scaled_read(&t->cs);
+	tb += mul_u64_u64_div_u64(lost_ns, t->hz, NSEC_PER_SEC);
+	boot_tb = tb - mul_u64_u64_div_u64(ns, t->hz, NSEC_PER_SEC) - 1;
+
+	set_tb(upper_32_bits(tb), lower_32_bits(tb));
+	t->scaled = false;
+	t->cs.vdso_clock_mode = VDSO_CLOCKMODE_ARCHTIMER;
+	ppc_tb_freq_set(t->hz);
+
+	/* its next event is relative to the old timebase if it can't be reprogrammed */
+	if (clockevents_update_freq(dec, ppc_tb_freq)) {
+		__this_cpu_write(decrementers_next_tb, 0);
+		set_dec(1);
+	}
+}
+
+void ppc_tb_rate_finish(void)
+{
+	struct tb_clocksource *t = tbrc.next;
+
+	if (!t)
+		return;
+
+	clocksource_set_rating(tbrc.cur, 1);
+	/* so the ratings don't creep up with every switch */
+	clocksource_set_rating(&t->cs, clocksource_timebase.rating + 1);
+	tbrc.cur = &t->cs;
+	tbrc.next = NULL;
+}
+
+void ppc_tb_rate_abort(void)
+{
+	struct tb_clocksource *t = tbrc.next;
+
+	if (!t)
+		return;
+
+	/* the old one picks up exactly where this one left off */
+	clocksource_set_rating(&t->cs, 1);
+	tbrc.next = NULL;
+}
+
+/* with interrupts off: time that passed which the timebase did not see */
+void ppc_tb_advance(u64 ns)
+{
+	u64 ticks = mul_u64_u64_div_u64(ns, ppc_tb_freq, NSEC_PER_SEC);
+	u64 tb = get_tb() + ticks;
+
+	set_tb(upper_32_bits(tb), lower_32_bits(tb));
+	/* an event may well be due now */
+	set_dec(1);
+}
+#endif /* CONFIG_PPC_TB_RATE_CHANGE */
 
 /* This function is only called on the boot processor */
 void __init time_init(void)
