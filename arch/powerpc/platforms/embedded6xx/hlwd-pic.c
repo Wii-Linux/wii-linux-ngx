@@ -220,7 +220,7 @@ void hlwd_quiesce(void)
 }
 
 
-#ifdef CONFIG_PM_SLEEP
+#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_WII_PM)
 
 /*
  * The controller sits outside the CPU and is not necessarily kept alive
@@ -228,7 +228,7 @@ void hlwd_quiesce(void)
  */
 static u32 hlwd_pic_saved_imr, hlwd_pic_saved_starlet_imr;
 
-static int hlwd_pic_suspend(void *data)
+int hlwd_pic_suspend(void *data)
 {
 	void __iomem *io_base = hlwd_irq_host->host_data;
 
@@ -237,7 +237,7 @@ static int hlwd_pic_suspend(void *data)
 	return 0;
 }
 
-static void hlwd_pic_resume(void *data)
+void hlwd_pic_resume(void *data)
 {
 	void __iomem *io_base = hlwd_irq_host->host_data;
 
@@ -263,4 +263,4 @@ static int __init hlwd_pic_pm_init(void)
 }
 device_initcall(hlwd_pic_pm_init);
 
-#endif /* CONFIG_PM_SLEEP */
+#endif /* CONFIG_PM_SLEEP || CONFIG_WII_PM */

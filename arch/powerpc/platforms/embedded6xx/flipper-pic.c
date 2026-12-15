@@ -245,10 +245,10 @@ int flipper_is_reset_button_pressed(void)
 }
 
 
-#ifdef CONFIG_PM_SLEEP
+#if defined(CONFIG_PM_SLEEP) || defined(CONFIG_WII_PM)
 static u32 flipper_pic_saved_imr;
 
-static int flipper_pic_suspend(void *data)
+int flipper_pic_suspend(void *data)
 {
 	void __iomem *io_base = flipper_irq_host->host_data;
 
@@ -256,7 +256,7 @@ static int flipper_pic_suspend(void *data)
 	return 0;
 }
 
-static void flipper_pic_resume(void *data)
+void flipper_pic_resume(void *data)
 {
 	void __iomem *io_base = flipper_irq_host->host_data;
 
