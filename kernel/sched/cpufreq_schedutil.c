@@ -24,6 +24,11 @@ struct sugov_policy {
 	raw_spinlock_t		update_lock;
 	u64			last_freq_update_time;
 	s64			freq_update_delay_ns;
+	unsigned int		switch_cost_pm;
+	u64			sat_credit;
+	unsigned int		load_avg;
+	u64			sat_last;
+	u64			sat_idle;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
 
@@ -71,6 +76,19 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 	 */
 	sg_policy->freq_update_delay_ns =
 		(s64)sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
+
+	/*
+	 * The time the CPU is stalled by a switch, in per mille of the time
+	 * between switches, if that is enough to matter.
+	 */
+	sg_policy->switch_cost_pm = 0;
+	if (sg_policy->freq_update_delay_ns) {
+		u64 cost = div64_u64((u64)sg_policy->policy->cpuinfo.transition_latency * 1000,
+				     sg_policy->freq_update_delay_ns);
+
+		if (cost >= 100)
+			sg_policy->switch_cost_pm = min_t(u64, cost, 1000);
+	}
 }
 
 static void sugov_update_rate_limit_us_sync(struct sugov_policy *sg_policy)
@@ -215,19 +233,89 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
  * cpufreq driver limitations.
  */
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
-				  unsigned long util, unsigned long max)
+				  unsigned long util, unsigned long max, u64 time)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned int freq;
+	unsigned int freq, raw, next, cur;
+	u64 dt, dt_avg, window, idle, idle_dt;
+	unsigned int cost = sg_policy->switch_cost_pm;
 
-	freq = get_capacity_ref_freq(policy);
-	freq = map_util_freq(util, freq, max);
+	raw = get_capacity_ref_freq(policy);
+	raw = map_util_freq(util, raw, max);
+	freq = raw;
 
-	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
+	/*
+	 * A switch that stalls the CPU only pays off if the current frequency
+	 * is close to being fully used, or if the lower one would be left with
+	 * a good share of idle time.  Instead of the usual headroom, ask for
+	 * the former at 1 - cost, and for the latter at 1 - cost * 2.5.
+	 */
+	if (cost)
+		freq = div_u64((u64)raw * 1000, 1000 - cost);
+
+	/* every update counts towards the load average, so it can't be skipped */
+	if (!cost && freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
 
 	sg_policy->cached_raw_freq = freq;
-	return cpufreq_driver_resolve_freq(policy, freq);
+	next = cpufreq_driver_resolve_freq(policy, freq);
+
+	cur = sg_policy->next_freq;
+	if (!cost || !cur || sg_policy->need_freq_update)
+		return next;
+
+	dt = time - sg_policy->sat_last;
+	sg_policy->sat_last = time;
+	idle = get_cpu_idle_time(policy->cpu, NULL, 0) * NSEC_PER_USEC;
+	idle_dt = idle > sg_policy->sat_idle ?
+		  min(idle - sg_policy->sat_idle, dt) : 0;
+	sg_policy->sat_idle = idle;
+
+	/*
+	 * A moving average over several times the minimum time between updates,
+	 * of what frequency the load called for.  Time with no updates was
+	 * idle too, so a long gap weighs in as much as it should.
+	 */
+	window = 4 * sg_policy->freq_update_delay_ns;
+	dt_avg = min_t(u64, dt, window);
+	sg_policy->load_avg += div64_s64((s64)((int)raw - (int)sg_policy->load_avg) * (s64)dt_avg,
+					 window + dt_avg);
+
+	if (next > cur) {
+		/*
+		 * The faster frequency has to save more than the switch costs,
+		 * and a burst is likely to last about as long as it already has.
+		 * It only saves (next - cur) / next of that time.
+		 * Only time actually spent running counts, as the utilization
+		 * stays high for a while after a short burst.  Bursts are often
+		 * interrupted by short waits, so idle time only drains the
+		 * credit at half the rate.
+		 */
+		sg_policy->sat_credit += dt - idle_dt;
+		sg_policy->sat_credit -= min(sg_policy->sat_credit, idle_dt / 2);
+		if (sg_policy->sat_credit <
+		    div_u64((u64)policy->cpuinfo.transition_latency * next, next - cur)) {
+			return cur;
+		}
+		sg_policy->sat_credit = 0;
+		return next;
+	}
+
+	sg_policy->sat_credit -= min(sg_policy->sat_credit, dt / 2);
+
+	if (next >= cur)
+		return next;
+
+	/*
+	 * Going back up after a short pause costs a full switch, so only give
+	 * the faster frequency up once what the load has called for, over a
+	 * good while, would leave the lower one with a good share of idle time.
+	 * Spikes, like a periodic refresh of a screen, don't count against that.
+	 */
+	if (sg_policy->load_avg >= next - div_u64((u64)next * cost * 5, 2000)) {
+		return cur;
+	}
+	return next;
 }
 
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
@@ -251,13 +339,22 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
 	unsigned long min, max, util = scx_cpuperf_target(sg_cpu->cpu);
 
+	/*
+	 * The estimates of what a task or the runqueue might need soon are not
+	 * worth a switch that stalls the CPU, only what it has really used is.
+	 */
 	if (!scx_switched_all())
-		util += cpu_util_cfs_boost(sg_cpu->cpu);
+		util += sg_cpu->sg_policy->switch_cost_pm ?
+			READ_ONCE(cpu_rq(sg_cpu->cpu)->cfs.avg.util_avg) :
+			cpu_util_cfs_boost(sg_cpu->cpu);
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
 	util = max(util, boost);
 	sg_cpu->bw_min = min;
 	sg_cpu->bw_max = max;
-	sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
+	if (sg_cpu->sg_policy->switch_cost_pm)
+		sg_cpu->util = max(min, min(util, max));
+	else
+		sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
 }
 
 /**
@@ -455,7 +552,7 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
 
-	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
+	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap, time);
 
 	if (sugov_hold_freq(sg_cpu) && next_f < sg_policy->next_freq &&
 	    !sg_policy->need_freq_update) {
@@ -534,7 +631,7 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		util = max(j_sg_cpu->util, util);
 	}
 
-	return get_next_freq(sg_policy, util, max_cap);
+	return get_next_freq(sg_policy, util, max_cap, time);
 }
 
 static void
