@@ -27,6 +27,18 @@ extern struct clock_event_device decrementer_clockevent;
 extern u64 decrementer_max;
 
 
+
+/*
+ * For when the timebase changes rate under us, see time.c.  prepare and
+ * finish/abort can sleep, commit and advance need interrupts off.
+ */
+int ppc_tb_rate_add(unsigned long hz);
+int ppc_tb_rate_prepare(unsigned long new_hz);
+void ppc_tb_rate_commit(u64 lost_ns);
+void ppc_tb_rate_finish(void);
+void ppc_tb_rate_abort(void);
+void ppc_tb_advance(u64 ns);
+
 extern void generic_calibrate_decr(void);
 
 #ifdef CONFIG_PPC_SPLPAR
