@@ -3893,9 +3893,9 @@ static int vifb_resume(struct device *dev)
 
 	return error;
 }
-#endif
 
 static DEFINE_SIMPLE_DEV_PM_OPS(vifb_pm_ops, vifb_suspend, vifb_resume);
+#endif
 
 static struct of_device_id vifb_of_match[] = {
 	{ .compatible = "nintendo,flipper-vi", },
@@ -3910,7 +3910,9 @@ static struct platform_driver vifb_of_driver = {
 		.name = DRV_MODULE_NAME,
 		.owner = THIS_MODULE,
 		.of_match_table = vifb_of_match,
+#ifdef CONFIG_PM_SLEEP
 		.pm = pm_sleep_ptr(&vifb_pm_ops),
+#endif
 	},
 	.probe = vifb_of_probe,
 	.remove = vifb_of_remove,
