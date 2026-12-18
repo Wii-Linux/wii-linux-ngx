@@ -24,6 +24,15 @@
 
 #define HLWD_AES_DMA_ALIGN 64
 
+/*
+ * Each half of the bounce buffer (input and output). A cbc(aes) request
+ * bounces only when its buffers aren't 64-byte aligned. Aligned requests
+ * like dm-crypt sectors go straight to the engine in pieces of up to
+ * HLWD_CRYPTO_CHUNK. At 4 KiB both halves and the caller's data stay
+ * in the 32 KiB L1 data cache.
+ */
+#define HLWD_AES_BOUNCE SZ_4K
+
 #define AES_CTRL_EXEC BIT(31)
 #define AES_CTRL_IRQ  BIT(30)
 #define AES_CTRL_ENA  BIT(28)
@@ -132,7 +141,7 @@ static void hlwd_aes_clear(struct hlwd_crypto *h)
  */
 static int hlwd_aes_drop_line(struct hlwd_crypto *h)
 {
-	dma_addr_t line = h->dma + HLWD_CRYPTO_CHUNK;
+	dma_addr_t line = h->dma + HLWD_AES_BOUNCE;
 	u32 ctrl;
 
 	hlwd_crypto_write(h, AES_SRC, lower_32_bits(line));
@@ -171,34 +180,34 @@ static int hlwd_aes_do_bounce(struct skcipher_request *req,
 	int ret = 0;
 
 	while (off < req->cryptlen) {
-		len = min_t(unsigned int, req->cryptlen - off, HLWD_CRYPTO_CHUNK);
+		len = min_t(unsigned int, req->cryptlen - off, HLWD_AES_BOUNCE);
 		scatterwalk_map_and_copy(h->buf, req->src, off, len, 0);
 		if (decrypt)
 			memcpy(next_iv, h->buf + len - AES_BLOCK_SIZE, sizeof(next_iv));
 
 		hlwd_crypto_buf_to_dev(h, 0, len);
-		hlwd_crypto_buf_for_dev(h, HLWD_CRYPTO_CHUNK, len);
+		hlwd_crypto_buf_for_dev(h, HLWD_AES_BOUNCE, len);
 		ret = hlwd_aes_exec(h, ctx, decrypt, iv, h->dma,
-				    h->dma + HLWD_CRYPTO_CHUNK, len);
+				    h->dma + HLWD_AES_BOUNCE, len);
 		if (ret)
 			break;
-		hlwd_crypto_buf_to_cpu(h, HLWD_CRYPTO_CHUNK, len);
+		hlwd_crypto_buf_to_cpu(h, HLWD_AES_BOUNCE, len);
 
 		if (!decrypt)
-			memcpy(next_iv, h->buf + HLWD_CRYPTO_CHUNK + len - AES_BLOCK_SIZE,
+			memcpy(next_iv, h->buf + HLWD_AES_BOUNCE + len - AES_BLOCK_SIZE,
 			       sizeof(next_iv));
 
-		scatterwalk_map_and_copy(h->buf + HLWD_CRYPTO_CHUNK, req->dst, off, len, 1);
+		scatterwalk_map_and_copy(h->buf + HLWD_AES_BOUNCE, req->dst, off, len, 1);
 		memcpy(iv, next_iv, AES_BLOCK_SIZE);
 		off += len;
 	}
 
-	len = min_t(unsigned int, req->cryptlen, HLWD_CRYPTO_CHUNK);
+	len = min_t(unsigned int, req->cryptlen, HLWD_AES_BOUNCE);
 	memzero_explicit(h->buf, len);
-	memzero_explicit(h->buf + HLWD_CRYPTO_CHUNK, len);
+	memzero_explicit(h->buf + HLWD_AES_BOUNCE, len);
 	/* write the zeros back, so the data does not stay in RAM */
 	hlwd_crypto_buf_to_dev(h, 0, len);
-	hlwd_crypto_buf_to_dev(h, HLWD_CRYPTO_CHUNK, len);
+	hlwd_crypto_buf_to_dev(h, HLWD_AES_BOUNCE, len);
 	return ret;
 }
 
@@ -384,7 +393,7 @@ static int hlwd_aes_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	h = hlwd_crypto_init(pdev, HLWD_CRYPTO_CHUNK * 2);
+	h = hlwd_crypto_init(pdev, HLWD_AES_BOUNCE * 2);
 	if (IS_ERR(h)) {
 		ret = PTR_ERR(h);
 		goto out;
