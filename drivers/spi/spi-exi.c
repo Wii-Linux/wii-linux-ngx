@@ -1335,9 +1335,9 @@ static int exi_spi_resume(struct device *dev)
 
 	return 0;
 }
-#endif
 
 static DEFINE_SIMPLE_DEV_PM_OPS(exi_spi_pm_ops, exi_spi_suspend, exi_spi_resume);
+#endif
 
 static const struct of_device_id exi_spi_of_match[] = {
 	{ .compatible = "nintendo,flipper-exi" },   /* GameCube */
@@ -1351,7 +1351,9 @@ static struct platform_driver exi_spi_driver = {
 	.driver = {
 		.name = "exi-spi",
 		.of_match_table = exi_spi_of_match,
+#ifdef CONFIG_PM_SLEEP
 		.pm = pm_sleep_ptr(&exi_spi_pm_ops),
+#endif
 	},
 	.probe  = exi_spi_probe,
 	.remove = exi_spi_remove,
