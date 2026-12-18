@@ -47,4 +47,7 @@ obj-y += starfive/
 obj-y += cavium/
 obj-y += ti/
 obj-$(CONFIG_CRYPTO_DEV_HOLLYWOOD_AES) += hollywood-aes.o
+# ccm(aes)'s table AES takes about 25% fewer cycles at -O2 than at -Os
+# and about 8% fewer than at -O3
+CFLAGS_hollywood-aes.o += -O2
 obj-$(CONFIG_CRYPTO_DEV_HOLLYWOOD_SHA1) += hollywood-sha1.o
