@@ -1036,9 +1036,9 @@ static int si_resume(struct device *dev)
 
 	return 0;
 }
-#endif
 
 static DEFINE_SIMPLE_DEV_PM_OPS(si_pm_ops, si_suspend, si_resume);
+#endif
 
 static const struct of_device_id si_of_match[] = {
 	{ .compatible = "nintendo,flipper-si" },
@@ -1055,7 +1055,9 @@ static struct platform_driver si_of_driver = {
 		.name = DRV_MODULE_NAME,
 		.owner = THIS_MODULE,
 		.of_match_table = si_of_match,
+#ifdef CONFIG_PM_SLEEP
 		.pm = pm_sleep_ptr(&si_pm_ops),
+#endif
 	},
 	.probe = si_of_probe,
 	.remove = si_of_remove,
