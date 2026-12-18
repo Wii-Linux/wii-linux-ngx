@@ -681,9 +681,9 @@ static int ai_resume(struct device *dev)
 	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 	return 0;
 }
-#endif
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ai_pm_ops, ai_suspend, ai_resume);
+#endif
 
 static struct of_device_id ai_of_match[] = {
 	{ .compatible = "nintendo,flipper-ai" },
@@ -698,7 +698,9 @@ static struct platform_driver ai_of_driver = {
 		.name = DRV_MODULE_NAME,
 		.owner = THIS_MODULE,
 		.of_match_table = ai_of_match,
+#ifdef CONFIG_PM_SLEEP
 		.pm = pm_sleep_ptr(&ai_pm_ops),
+#endif
 	},
 	.probe = ai_of_probe,
 	.remove = ai_of_remove,
