@@ -24,6 +24,12 @@
 #define SHA_H3   0x14
 #define SHA_H4   0x18
 
+/*
+ * Requests are copied through the buffer in pieces of this size. One page
+ * is the smallest it can be and sha1 users normally hash on the CPU.
+ */
+#define HLWD_SHA_BUF SZ_4K
+
 static struct hlwd_crypto *sha_device;
 static DEFINE_MUTEX(sha_device_lock);
 
@@ -172,7 +178,7 @@ static int hlwd_sha_do_one(struct crypto_engine *engine, void *areq)
 
 	while (nbytes - off >= SHA1_BLOCK_SIZE) {
 		len = min_t(unsigned int, round_down(nbytes - off, SHA1_BLOCK_SIZE),
-			    HLWD_CRYPTO_CHUNK);
+			    HLWD_SHA_BUF);
 		scatterwalk_map_and_copy(h->buf, req->src, off, len, 0);
 		ret = hlwd_sha_blocks(h, s, len);
 		if (ret)
@@ -206,7 +212,7 @@ static int hlwd_sha_do_one(struct crypto_engine *engine, void *areq)
 	}
 out:
 	rctx->error = ret;
-	len = min_t(u64, (u64)nbytes + 128, HLWD_CRYPTO_CHUNK);
+	len = min_t(u64, (u64)nbytes + 128, HLWD_SHA_BUF);
 	memzero_explicit(h->buf, len);
 	/* write the zeros back, so the data does not stay in RAM */
 	hlwd_crypto_buf_to_dev(h, 0, len);
@@ -257,7 +263,7 @@ static int hlwd_sha_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	h = hlwd_crypto_init(pdev, HLWD_CRYPTO_CHUNK);
+	h = hlwd_crypto_init(pdev, HLWD_SHA_BUF);
 	if (IS_ERR(h)) {
 		ret = PTR_ERR(h);
 		goto out;
