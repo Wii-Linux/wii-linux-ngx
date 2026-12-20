@@ -86,7 +86,6 @@ static const struct sdhci_pltfm_data sdhci_hlwd_pdata = {
 	.quirks = SDHCI_QUIRK_32BIT_DMA_ADDR |
 		  SDHCI_QUIRK_32BIT_DMA_SIZE |
 		  SDHCI_QUIRK_NO_LED,
-	.quirks2 = SDHCI_QUIRK2_NO_BOUNCE_BUFFER,
 	.ops = &sdhci_hlwd_ops,
 };
 
@@ -94,7 +93,6 @@ static const struct sdhci_pltfm_data sdhci_hlwd_sdio_pdata = {
 	.quirks = SDHCI_QUIRK_32BIT_DMA_ADDR |
 		  SDHCI_QUIRK_32BIT_DMA_SIZE |
 		  SDHCI_QUIRK_NO_LED,
-	.quirks2 = SDHCI_QUIRK2_NO_BOUNCE_BUFFER,
 	.ops = &sdhci_hlwd_sdio_ops,
 };
 
