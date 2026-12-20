@@ -271,17 +271,16 @@ static void __init vi_setup_video(void __iomem *io_base, unsigned long xfb_start
  */
 static void __iomem *vi_setup_io_base(struct device_node *np)
 {
-	phys_addr_t paddr;
-	const unsigned int *reg;
-	void *io_base = NULL;
+	struct resource res;
+	int idx;
 
-	reg = of_get_property(np, "reg", NULL);
-	if (reg) {
-		paddr = of_translate_address(np, reg);
-		if (paddr)
-			io_base = ioremap(paddr, reg[1]);
-	}
-	return io_base;
+	idx = of_property_match_string(np, "reg-names", "vi");
+	if (idx < 0)
+		idx = 0;
+	if (of_address_to_resource(np, idx, &res))
+		return NULL;
+
+	return ioremap(res.start, resource_size(&res));
 }
 
 /*
@@ -293,6 +292,7 @@ static void __iomem *vi_setup_io_base(struct device_node *np)
 static struct of_device_id gcnvi_udbg_ids[] __initdata = {
 	{ .compatible = "nintendo,hollywood-vi", },
 	{ .compatible = "nintendo,flipper-vi", },
+	{ }
 };
 
 static struct console_data gcnvi_udbg_console;
