@@ -61,10 +61,11 @@ static int __init early_init_dt_alloc_reserved_memory_arch(phys_addr_t size,
 /*
  * On some architectures (e.g. ARM64) the linear mapping is not yet usable
  * during the early reserved memory scan, so the array has to be accessed
- * through a temporary early mapping. PPC64 runs the scan before early_ioremap
- * is initialized, but the memory returned by memblock is already accessible.
+ * through a temporary early mapping. PowerPC runs the scan before early_ioremap
+ * can map anything (PPC64) or before the MMU setup is done (PPC32), but the
+ * memory returned by memblock is already accessible through the linear map.
  */
-#if defined(CONFIG_GENERIC_EARLY_IOREMAP) && !defined(CONFIG_PPC64)
+#if defined(CONFIG_GENERIC_EARLY_IOREMAP) && !defined(CONFIG_PPC)
 #include <asm/early_ioremap.h>
 static inline void * __init early_array_map(void *array, size_t size)
 {
