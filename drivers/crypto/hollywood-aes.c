@@ -18,6 +18,7 @@
 #include <linux/unaligned.h>
 #include <linux/scatterlist.h>
 #include <linux/of.h>
+#include <asm/hlwd-ahb.h>
 #include "hollywood.h"
 
 #define AES_CTRL  0x00
@@ -145,42 +146,21 @@ static void hlwd_aes_clear(struct hlwd_crypto *h)
 	}
 }
 
-/*
- * The engine's DMA reuses the last 32-byte line it read, without going to
- * memory, when the next command starts in that line. IOS and MINI clear
- * it with a memory controller flush before each command. Copying one
- * block from a line no request starts at (the bounce output half) does
- * the same.
- */
-static int hlwd_aes_drop_line(struct hlwd_crypto *h)
-{
-	dma_addr_t line = h->dma + HLWD_AES_BOUNCE;
-	u32 ctrl;
-
-	hlwd_crypto_write(h, AES_SRC, lower_32_bits(line));
-	hlwd_crypto_write(h, AES_DEST, lower_32_bits(line));
-	/* EXEC without ENA: a plain one-block copy, without an interrupt */
-	hlwd_crypto_write(h, AES_CTRL, AES_CTRL_EXEC);
-	return read_poll_timeout_atomic(in_be32, ctrl, !(ctrl & AES_CTRL_EXEC),
-					0, 100, false, h->regs + AES_CTRL);
-}
-
 static int hlwd_aes_exec(struct hlwd_crypto *h, struct hlwd_aes_ctx *ctx,
 			 bool decrypt, const u8 *iv, dma_addr_t src,
 			 dma_addr_t dst, unsigned int len)
 {
 	int ret;
 
-	ret = hlwd_aes_drop_line(h);
-	if (ret)
-		return ret;
-
+	hlwd_ahb_flush_to(HLWD_AHB_AES);
 	hlwd_aes_load(h, ctx->key, iv);
 	hlwd_crypto_write(h, AES_SRC, lower_32_bits(src));
 	hlwd_crypto_write(h, AES_DEST, lower_32_bits(dst));
-	return hlwd_crypto_run(h, AES_CTRL_EXEC | AES_CTRL_ENA | AES_CTRL_IRQ |
-			       (decrypt ? AES_CTRL_DEC : 0) |
-			       (len / AES_BLOCK_SIZE - 1));
+	ret = hlwd_crypto_run(h, AES_CTRL_EXEC | AES_CTRL_ENA | AES_CTRL_IRQ |
+			      (decrypt ? AES_CTRL_DEC : 0) |
+			      (len / AES_BLOCK_SIZE - 1));
+	hlwd_ahb_flush_from(HLWD_AHB_AES);
+	return ret;
 }
 
 /* Fallback (slow): stage everything through the bounce buffer */
@@ -428,8 +408,7 @@ static struct skcipher_engine_alg hlwd_aes_alg = {
 #define HCCM_HW_MIN	128	/* MAC input below this many bytes runs all on the CPU */
 #define HCCM_PIECE	1024	/* bytes of CTR between engine commands when decrypting */
 #define HCCM_RELOAD	16	/* blocks between loads of the tables */
-#define HCCM_LINE	32	/* the engine's DMA line (see hlwd_aes_drop_line()) */
-#define HCCM_MARK	0x6863636d6d61726bULL	/* see hccm_hw_result() */
+#define HCCM_LINE	32	/* the engine's DMA line */
 
 struct hccm_ctx {
 	u32 rk[AES_MAX_KEYLENGTH_U32];	/* round keys as big-endian words */
@@ -616,24 +595,15 @@ static void hccm_ctr(struct hccm_req *r, u8 *dst, const u8 *src, unsigned int le
 static void hccm_hw_start(struct hccm_req *r, unsigned int end)
 {
 	struct hlwd_crypto *h = r->h;
-	unsigned int out = HLWD_AES_BOUNCE + end - AES_BLOCK_SIZE, i;
 	u32 ctrl = AES_CTRL_EXEC | AES_CTRL_ENA | ((end - r->sent) / AES_BLOCK_SIZE - 1);
-	u64 *mark = (u64 *)(h->buf + out);
+	unsigned int i;
 
 	if (r->err)
 		return;
 	hlwd_crypto_buf_to_dev(h, r->sent, end - r->sent);
-	mark[0] = HCCM_MARK;
-	mark[1] = HCCM_MARK;
-	hlwd_crypto_buf_to_dev(h, out, AES_BLOCK_SIZE);
+	hlwd_crypto_buf_for_dev(h, HLWD_AES_BOUNCE + r->sent, end - r->sent);
+	hlwd_ahb_flush_to(HLWD_AHB_AES);
 	if (!r->started) {
-		/*
-		 * The first command starts in the buffer's first line. The
-		 * engine may still hold that line from the last request.
-		 */
-		r->err = hlwd_aes_drop_line(h);
-		if (r->err)
-			return;
 		for (i = 0; i < 4; i++) {
 			hlwd_crypto_write(h, AES_KEY, r->ctx->rk[i]);
 			hlwd_crypto_write(h, AES_IV, 0);
@@ -666,33 +636,19 @@ static bool hccm_hw_wait(struct hccm_req *r, bool nowait)
 	}
 	if (ctrl & HLWD_CRYPTO_CTRL_ERR)
 		r->err = -EIO;
+	hlwd_ahb_flush_from(HLWD_AHB_AES);
 	r->sent = r->end;
 	r->running = false;
 	return true;
 }
 
-static bool hccm_hw_landed(struct hlwd_crypto *h, unsigned int out)
-{
-	const u64 *p = (const u64 *)(h->buf + out);
-
-	hlwd_crypto_buf_to_cpu(h, out, AES_BLOCK_SIZE);
-	return READ_ONCE(p[0]) != HCCM_MARK && READ_ONCE(p[1]) != HCCM_MARK;
-}
-
-/*
- * The last command's last output block is the MAC so far. The engine
- * clears EXEC before that block reaches memory. IOS and MINI flush the
- * engine's path to memory after each command. Here the block is read only
- * once it has replaced the mark.
- */
+/* The last command's last output block is the MAC so far */
 static void hccm_hw_result(struct hccm_req *r)
 {
 	struct hlwd_crypto *h = r->h;
 	unsigned int out = HLWD_AES_BOUNCE + r->end - AES_BLOCK_SIZE;
-	bool landed;
 
-	if (read_poll_timeout_atomic(hccm_hw_landed, landed, landed, 0, 1000, false, h, out))
-		r->err = -ETIMEDOUT;
+	hlwd_crypto_buf_to_cpu(h, out, AES_BLOCK_SIZE);
 	memcpy(r->mac, h->buf + out, AES_BLOCK_SIZE);
 }
 
