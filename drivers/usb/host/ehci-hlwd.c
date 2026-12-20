@@ -32,6 +32,8 @@
 #include <linux/of.h>
 #include <linux/signal.h>
 
+#include <asm/hlwd-ahb.h>
+
 #include "hlwd-urb.h"
 
 #define DRV_MODULE_NAME "ehci-hlwd"
@@ -78,6 +80,38 @@ out:
 	return error;
 }
 
+/*
+ * The controller reads and writes the schedule and the data through AHB
+ * buffers that nothing keeps coherent: invalidate its read buffer once the CPU
+ * has changed what it reads, and flush its write buffer before the CPU looks
+ * at what it wrote.
+ */
+static irqreturn_t ehci_hlwd_irq(struct usb_hcd *hcd)
+{
+	irqreturn_t ret;
+
+	hlwd_ahb_flush_from(HLWD_AHB_EHCI);
+	ret = ehci_irq(hcd);
+	hlwd_ahb_flush_to(HLWD_AHB_EHCI);
+	return ret;
+}
+
+static int ehci_hlwd_urb_enqueue(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flags)
+{
+	int ret = ehci_urb_enqueue(hcd, urb, mem_flags);
+
+	hlwd_ahb_flush_to(HLWD_AHB_EHCI);
+	return ret;
+}
+
+static int ehci_hlwd_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
+{
+	int ret = ehci_urb_dequeue(hcd, urb, status);
+
+	hlwd_ahb_flush_to(HLWD_AHB_EHCI);
+	return ret;
+}
+
 static const struct hc_driver ehci_hlwd_hc_driver = {
 	.description		= hcd_name,
 	.product_desc		= "Nintendo Wii EHCI Host Controller",
@@ -86,7 +120,7 @@ static const struct hc_driver ehci_hlwd_hc_driver = {
 	/*
 	 * generic hardware linkage
 	 */
-	.irq			= ehci_irq,
+	.irq			= ehci_hlwd_irq,
 	.flags			= HCD_USB2 | HCD_NO_COHERENT_MEM | HCD_DMA,
 
 	/*
@@ -100,8 +134,8 @@ static const struct hc_driver ehci_hlwd_hc_driver = {
 	/*
 	 * managing i/o requests and associated device resources
 	 */
-	.urb_enqueue		= ehci_urb_enqueue,
-	.urb_dequeue		= ehci_urb_dequeue,
+	.urb_enqueue		= ehci_hlwd_urb_enqueue,
+	.urb_dequeue		= ehci_hlwd_urb_dequeue,
 	.map_urb_for_dma	= hlwd_map_urb_for_dma,
 	.unmap_urb_for_dma	= hlwd_unmap_urb_for_dma,
 	.endpoint_disable	= ehci_endpoint_disable,

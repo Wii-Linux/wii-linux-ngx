@@ -38,6 +38,8 @@
 #include <asm/prom.h>
 #include <asm/time.h>	/* for mftb() */
 
+#include <asm/hlwd-ahb.h>
+
 #include "hlwd-urb.h"
 
 #define DRV_MODULE_NAME "ohci-hlwd"
@@ -54,6 +56,7 @@ struct ohci_hlwd {
 	struct ed	*empty_ed;
 	struct td	*dummy_td;
 	spinlock_t	control_quirk_lock;
+	enum hlwd_ahb_client client;
 };
 
 /* convert between an ohci pointer and the corresponding ohci_hlwd */
@@ -198,6 +201,7 @@ static int hlwd_ohci_urb_enqueue (
 ) {
 	struct ohci_hcd	*ohci;
 	unsigned int type;
+	int ret;
 
 	if (hcd && urb) {
 		ohci = hcd_to_ohci(hcd);
@@ -208,7 +212,28 @@ static int hlwd_ohci_urb_enqueue (
 			ohci_hlwd_control_quirk(ohci);
 	}
 
-	return ohci_urb_enqueue(hcd, urb, mem_flags);
+	ret = ohci_urb_enqueue(hcd, urb, mem_flags);
+	hlwd_ahb_flush_to(ohci_to_hlwd(hcd_to_ohci(hcd))->client);
+	return ret;
+}
+
+static int hlwd_ohci_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
+{
+	int ret = ohci_urb_dequeue(hcd, urb, status);
+
+	hlwd_ahb_flush_to(ohci_to_hlwd(hcd_to_ohci(hcd))->client);
+	return ret;
+}
+
+static irqreturn_t hlwd_ohci_irq(struct usb_hcd *hcd)
+{
+	struct ohci_hlwd *hlwd = ohci_to_hlwd(hcd_to_ohci(hcd));
+	irqreturn_t ret;
+
+	hlwd_ahb_flush_from(hlwd->client);
+	ret = ohci_irq(hcd);
+	hlwd_ahb_flush_to(hlwd->client);
+	return ret;
 }
 
 static int ohci_hlwd_start(struct usb_hcd *hcd)
@@ -253,7 +278,7 @@ static const struct hc_driver ohci_hlwd_hc_driver = {
 	/*
 	 * generic hardware linkage
 	 */
-	.irq =			ohci_irq,
+	.irq =			hlwd_ohci_irq,
 	.flags =		HCD_USB11 | HCD_NO_COHERENT_MEM | HCD_DMA,
 
 	/*
@@ -267,7 +292,7 @@ static const struct hc_driver ohci_hlwd_hc_driver = {
 	 * managing i/o requests and associated device resources
 	 */
 	.urb_enqueue =		hlwd_ohci_urb_enqueue,
-	.urb_dequeue =		ohci_urb_dequeue,
+	.urb_dequeue =		hlwd_ohci_urb_dequeue,
 	.map_urb_for_dma	= hlwd_map_urb_for_dma,
 	.unmap_urb_for_dma	= hlwd_unmap_urb_for_dma,
 	.endpoint_disable =	ohci_endpoint_disable,
@@ -371,6 +396,7 @@ static int ohci_hcd_hlwd_probe(struct platform_device *op)
 
 	hlwd = (struct ohci_hlwd *)&ohci->priv;
 	spin_lock_init(&hlwd->control_quirk_lock);
+	hlwd->client = hcd->rsrc_start == 0x0d060000 ? HLWD_AHB_OHCI1 : HLWD_AHB_OHCI0;
 
 	/* lets the root hub use remote wakeup to wake the system from suspend */
 	device_wakeup_enable(hcd->self.controller);
