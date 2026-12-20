@@ -249,7 +249,7 @@ static const struct drm_encoder_funcs flipper_encoder_funcs = {
 };
 
 static const uint32_t flipper_formats[] = {
-	DRM_FORMAT_RGB565,
+	DRM_FORMAT_HOST_RGB565,
 };
 
 static const struct drm_mode_config_funcs flipper_mode_config_funcs = {
