@@ -12,6 +12,7 @@
 #include <crypto/sha1.h>
 #include <crypto/scatterwalk.h>
 #include <linux/of.h>
+#include <asm/hlwd-ahb.h>
 #include "hollywood.h"
 
 #define SHA_CTRL 0x00
@@ -121,6 +122,7 @@ static int hlwd_sha_blocks(struct hlwd_crypto *h, struct sha1_state *s,
 		hlwd_crypto_write(h, SHA_H0 + i * 4, s->state[i]);
 
 	hlwd_crypto_buf_to_dev(h, 0, len);
+	hlwd_ahb_flush_to(HLWD_AHB_SHA);
 	hlwd_crypto_write(h, SHA_SRC, lower_32_bits(h->dma));
 	ret = hlwd_crypto_run(h, SHA_CTRL_EXEC | SHA_CTRL_IRQ | (len / SHA1_BLOCK_SIZE - 1));
 	if (!ret)
