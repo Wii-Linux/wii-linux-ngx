@@ -591,7 +591,7 @@ impl platform::Driver for FlipperPlatformDriver {
         }
         */
 
-        let unreg_dev = drm::UnregisteredDevice::<FlipperDrmDriver>::new(pdev, Ok(()))?;
+        let unreg_dev = drm::UnregisteredDevice::<FlipperDrmDriver>::new(pdev)?;
         let drm_raw = unreg_dev.as_raw();
         let drm_ref: ARef<FlipperDrmDevice> = (&*unreg_dev).into();
 
@@ -664,9 +664,8 @@ const INFO: drm::DriverInfo = drm::DriverInfo {
 
 #[vtable]
 impl drm::Driver for FlipperDrmDriver {
-    type Data = ();
     type RegistrationData<'drm> = FlipperDrmRegistrationData<'drm>;
-    type File = FlipperDrmFileData;
+    type File<'a> = FlipperDrmFileData;
     type Object = Bo;
     type ParentDevice<Ctx: DeviceContext> = platform::Device<Ctx>;
 

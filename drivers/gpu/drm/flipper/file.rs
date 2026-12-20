@@ -32,13 +32,16 @@ const PE_DONE_BP: u32 = (0x45 << 24) | 2;
 pub(crate) struct FlipperDrmFileData {}
 
 /// Convenience type alias for our DRM `File` type
-pub(crate) type FlipperDrmFile = drm::file::File<FlipperDrmFileData>;
+pub(crate) type FlipperDrmFile = drm::file::File<FlipperDrmDriver>;
 
-impl drm::file::DriverFile for FlipperDrmFileData {
+impl drm::file::DriverFile<'_> for FlipperDrmFileData {
     type Driver = FlipperDrmDriver;
 
-    fn open(_dev: &drm::Device<Self::Driver>) -> Result<Pin<KBox<Self>>> {
-        KBox::try_pin_init(try_pin_init!(Self {}), GFP_KERNEL)
+    fn open(
+        _dev: &FlipperDrmDevice<Registered>,
+        _reg_data: &FlipperDrmRegistrationData<'_>,
+    ) -> impl PinInit<Self, Error> {
+        try_pin_init!(Self {})
     }
 }
 

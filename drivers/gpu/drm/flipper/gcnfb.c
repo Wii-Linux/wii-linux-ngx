@@ -35,6 +35,8 @@
 
 #include <linux/cma.h>
 #include <linux/completion.h>
+#include <linux/cpufreq.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -43,6 +45,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/io.h>
@@ -483,20 +486,15 @@ struct vi_ctl {
 	phys_addr_t gx_fifo_base;
 	void *fifo;
 	dma_addr_t fifo_dma;
-	void *xfb[VIFB_MAX_PAGES];
-	dma_addr_t xfb_dma[VIFB_MAX_PAGES];
-	size_t xfb_size;		/* size of one XFB, and of one RGB page */
+	void *xfb;
+	dma_addr_t xfb_dma;
+	size_t xfb_size;		/* size of the XFB, and of the RGB buffer */
 	unsigned int xfb_stride;
-	unsigned int pages;		/* buffer pairs in use: 1 or 2 */
-	unsigned int front;		/* XFB that VI is currently scanning */
-	u32 pan_offset;			/* RGB byte offset GX samples next */
 	unsigned int tile_w;		/* GX render tile size, <= EFB size */
 	unsigned int tile_h;
-	atomic_t vblank_count;		/* frames submitted by the IRQ thread */
-	wait_queue_head_t vblank_wait;
 	void *rgb_fb;
 	dma_addr_t rgb_fb_dma;
-	size_t rgb_fb_size;		/* all RGB pages together */
+	size_t rgb_fb_size;
 	void *indirect_map;
 	dma_addr_t indirect_map_dma;
 	bool gx_faulted;
@@ -1977,7 +1975,7 @@ static void gx_configure_mode(struct vi_ctl *ctl)
 	gx_bp_set_reg(ctl, BP_REG_EFB_COORDS_MIN | GX_COORDS(0, 0));
 	gx_bp_set_reg(ctl, BP_REG_XFB_STRIDE | (ctl->mode->width >> 4));
 	gx_bp_set_reg(ctl, BP_REG_XFB_ADDR |
-		      GX_TEX_IMAGE_ADDR(ctl->xfb_dma[0]));
+		      GX_TEX_IMAGE_ADDR(ctl->xfb_dma));
 	gx_setup_indirect_renderer(ctl);
 }
 
@@ -2114,16 +2112,15 @@ static int gx_init(struct vi_ctl *ctl)
 }
 
 /*
- * Render the RGB page at @rgb_offset into XFB @xfb_idx, one EFB-sized tile at
- * a time.  Returns 0 once the last copy has completed, or -EIO if GX is (or
- * has just become) faulted.
+ * Render the RGB buffer into the XFB, one EFB-sized tile at a time.  Returns 0
+ * once the last copy has completed, or -EIO if GX is (or has just become)
+ * faulted.
  */
-static int gx_copy_efb_to_xfb(struct vi_ctl *ctl, unsigned int xfb_idx,
-			      u32 rgb_offset)
+static int gx_copy_efb_to_xfb(struct vi_ctl *ctl)
 {
 	unsigned int width = ctl->mode->width;
 	unsigned int height = ctl->mode->height;
-	dma_addr_t rgb_dma = ctl->rgb_fb_dma + rgb_offset;
+	dma_addr_t rgb_dma = ctl->rgb_fb_dma;
 	unsigned int x0, y0, cw, ch;
 	dma_addr_t xfb_dma;
 	int error;
@@ -2133,15 +2130,12 @@ static int gx_copy_efb_to_xfb(struct vi_ctl *ctl, unsigned int xfb_idx,
 
 	dma_sync_single_for_device(ctl->dev, rgb_dma, ctl->xfb_size,
 				   DMA_TO_DEVICE);
-	/* Source page can change from frame to frame. */
-	gx_bp_set_reg(ctl, BP_REG_TEX_IMAGE3(0) | GX_TEX_IMAGE_ADDR(rgb_dma));
-
 	for (y0 = 0; y0 < height; y0 += ctl->tile_h) {
 		for (x0 = 0; x0 < width; x0 += ctl->tile_w) {
 			/* edge tiles render in full, but copy only what's left */
 			cw = min(ctl->tile_w, width - x0);
 			ch = min(ctl->tile_h, height - y0);
-			xfb_dma = ctl->xfb_dma[xfb_idx] +
+			xfb_dma = ctl->xfb_dma +
 				  y0 * ctl->xfb_stride + x0 * TV_BYTES_PER_PIXEL;
 
 			error = gx_arm_pe_finish(ctl);
@@ -2177,6 +2171,7 @@ static int gx_copy_efb_to_xfb(struct vi_ctl *ctl, unsigned int xfb_idx,
 fault:
 	WRITE_ONCE(ctl->gx_faulted, true);
 	dev_crit(ctl->dev, "disabling GX submissions after completion failure\n");
+	return -EIO;
 }
 
 static irqreturn_t vi_irq_handler(int irq, void *data)
@@ -2189,11 +2184,6 @@ static irqreturn_t vi_irq_handler(int irq, void *data)
 	val = in_be32(io_base + VI_DI0);
 	if (vi_dix_get_irq(val)) {
 		out_be32(io_base + VI_DI0, vi_dix_clear_irq(val));
-		return IRQ_HANDLED;
-	}
-	val = in_be32(io_base + VI_DI1);
-	if (vi_dix_get_irq(val)) {
-		out_be32(io_base + VI_DI1, vi_dix_clear_irq(val));
 		return IRQ_WAKE_THREAD;
 	}
 
@@ -2357,19 +2347,6 @@ static int vi_ave_get_video_format(struct vi_ctl *ctl,
 	return 0;
 }
 
-
-/*
- * Kill the AVE's analog output.  vi_ave_setup() brings it back.
- */
-static void vi_ave_kill(struct vi_ctl *ctl)
-{
-	if (!ctl->i2c_client)
-		return;
-
-	if (vi_ave_out8(ctl->i2c_client, 0x04, 0) ||
-	    vi_ave_out8(ctl->i2c_client, 0x01, 0))
-		dev_warn(ctl->dev, "AVE-RVL: failed to disable analog output\n");
-}
 
 static u8 vi_ave_gamma[] = {
 	0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00,
@@ -2611,7 +2588,6 @@ static int gcnfb_check_var(struct vi_ctl *ctl, struct fb_var_screeninfo *var)
 	struct vi_tv_mode *mode = ctl->mode;
 	int error = -EINVAL;
 	__u32 xres, yres, xres_virtual, yres_virtual;
-	unsigned int pages;
 
 	/* no custom viewports, sorry */
 	if ((var->xoffset != 0) ||
@@ -2678,20 +2654,6 @@ static int gcnfb_check_var(struct vi_ctl *ctl, struct fb_var_screeninfo *var)
 			   xres_virtual, yres_virtual, var->bits_per_pixel);
 		return -EINVAL;
 	}
-	pages = vifb_pages_for_virtual(mode, xres_virtual, yres_virtual);
-	if (pages > 1 && xres_virtual != mode->width) {
-		/* GX samples each page with a fixed stride of one TV line. */
-		dev_err(info->device, "double buffering needs xres_virtual == %u\n",
-			mode->width);
-		return -EINVAL;
-	}
-	/* GX always samples a full TV frame starting at the pan offset. */
-	if ((u64)var->yoffset * xres_virtual * sizeof(u16) +
-	    vifb_page_size(mode) > (u64)pages * vifb_page_size(mode)) {
-		dev_err(info->device, "y offset %u out of range\n", var->yoffset);
-		return -EINVAL;
-	}
-
 	var->xres = xres;
 	var->yres = yres;
 	var->xres_virtual = xres_virtual;
@@ -2714,17 +2676,13 @@ static int gcnfb_check_var(struct vi_ctl *ctl, struct fb_var_screeninfo *var)
 
 static void gcnfb_clear_all(struct vi_ctl *ctl)
 {
-	u32 *xfb;
-	int i;
+	u32 *xfb = ctl->xfb;
+	int i = ctl->xfb_size >> 2;
 
 	memset(ctl->rgb_fb, 0, ctl->rgb_fb_size);
 
-	for (page = 0; page < ctl->pages; page++) {
-		i = ctl->xfb_size >> 2;
-		xfb = ctl->xfb[page];
-		while (i--)
-			*(xfb++) = VI_YUYV_BLACK;
-	}
+	while (i--)
+		*(xfb++) = VI_YUYV_BLACK;
 }
 
 /*
@@ -2882,8 +2840,7 @@ static int gcnfb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 	new_stride = ctl->mode->width * TV_BYTES_PER_PIXEL;
 	new_size = new_stride * ctl->mode->height;
 	if (new_stride != old_stride || new_size != old_size) {
-		new_xfb = dma_alloc_coherent(ctl->dev, new_size, &new_dma,
-					    GFP_KERNEL);
+		new_xfb = vifb_xfb_alloc(ctl, new_size, &new_dma);
 		if (!new_xfb) {
 			error = -ENOMEM;
 			goto restore;
@@ -2892,9 +2849,8 @@ static int gcnfb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 						&new_rgb_dma, DMA_TO_DEVICE,
 						GFP_KERNEL);
 		if (!new_rgb) {
-			dev_err(ctl->dev, "unable to allocate %zu byte RGB buffer (%u page%s)\n",
-				new_size * new_pages, new_pages,
-				new_pages > 1 ? "s" : "");
+			dev_err(ctl->dev, "unable to allocate %zu byte RGB buffer\n",
+				new_size);
 			error = -ENOMEM;
 			goto restore;
 		}
@@ -2913,7 +2869,6 @@ static int gcnfb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 		ctl->xfb_dma = new_dma;
 		ctl->xfb_size = new_size;
 		ctl->xfb_stride = new_stride;
-		ctl->pages = new_pages;
 		resized = true;
 	}
 	if (ctl->mode != old_mode) {
@@ -2938,7 +2893,7 @@ static int gcnfb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 	out_be16(ctl->io_base + VI_DCR, vi_dcr_set_rst(0, 1));
 	udelay(2);
 	out_be16(ctl->io_base + VI_DCR, 0);
-	vi_set_framebuffer(ctl, ctl->xfb_dma[0]);
+	vi_set_framebuffer(ctl, ctl->xfb_dma);
 	vi_setup_tv_mode(ctl);
 #ifdef CONFIG_WII_AVE_RVL
 	if (ctl->i2c_client) {
@@ -2956,7 +2911,7 @@ static int gcnfb_apply_mode(struct vi_ctl *ctl, bool force_detect)
 	vi_enable_scanout(ctl);
 committed:
 	if (resized) {
-		dma_free_coherent(ctl->dev, old_size, old_xfb, old_dma);
+		vifb_xfb_free(ctl, old_size, old_xfb, old_dma);
 		dma_free_noncoherent(ctl->dev, old_rgb_size, old_rgb,
 				     old_rgb_dma, DMA_TO_DEVICE);
 	}
@@ -2974,12 +2929,11 @@ restore:
 	ctl->xfb_dma = old_dma;
 	ctl->xfb_size = old_size;
 	ctl->xfb_stride = old_stride;
-	ctl->pages = old_pages;
 	if (new_rgb)
 		dma_free_noncoherent(ctl->dev, new_size, new_rgb, new_rgb_dma,
 				     DMA_TO_DEVICE);
 	if (new_xfb)
-		dma_free_coherent(ctl->dev, new_size, new_xfb, new_dma);
+		vifb_xfb_free(ctl, new_size, new_xfb, new_dma);
 out:
 	vi_enable_interrupts(ctl, enabled);
 	mutex_unlock(&ctl->mode_lock);
@@ -3144,11 +3098,10 @@ struct vi_ctl *gcnfb_create(struct device *dev,
 
 	ctl->xfb_stride = ctl->mode->width * TV_BYTES_PER_PIXEL;
 	ctl->xfb_size = ctl->xfb_stride * ctl->mode->height;
-	ctl->pages = 1;
 	/* No memory-region (GameCube): keep allocating from normal RAM. */
 	ctl->xfb_pool = !of_reserved_mem_device_init(dev);
-	ctl->xfb[0] = vifb_xfb_alloc(ctl, ctl->xfb_size, &ctl->xfb_dma[0]);
-	if (!ctl->xfb[0]) {
+	ctl->xfb = vifb_xfb_alloc(ctl, ctl->xfb_size, &ctl->xfb_dma);
+	if (!ctl->xfb) {
 		error = -ENOMEM;
 		goto err_free_ctl;
 	}
@@ -3208,6 +3161,14 @@ struct vi_ctl *gcnfb_create(struct device *dev,
 	if (error)
 		goto err_vi_irq;
 	ctl->irq_requested = true;
+	ctl->cpufreq_nb.notifier_call = vifb_cpufreq_notify;
+	error = cpufreq_register_notifier(&ctl->cpufreq_nb,
+					  CPUFREQ_TRANSITION_NOTIFIER);
+	if (error)
+		dev_warn(dev, "unable to register cpufreq notifier: %d\n",
+			 error);
+	else
+		ctl->cpufreq_registered = true;
 
 	vi_enable_interrupts(ctl, 1);
 #ifdef CONFIG_WII_AVE_RVL
@@ -3233,8 +3194,10 @@ err_free_rgb_fb:
 	dma_free_noncoherent(dev, ctl->rgb_fb_size, ctl->rgb_fb,
 			     ctl->rgb_fb_dma, DMA_TO_DEVICE);
 err_free_xfb:
-	dma_free_coherent(dev, ctl->xfb_size, ctl->xfb, ctl->xfb_dma);
+	vifb_xfb_free(ctl, ctl->xfb_size, ctl->xfb, ctl->xfb_dma);
 err_free_ctl:
+	if (ctl->xfb_pool)
+		of_reserved_mem_device_release(dev);
 	kfree(ctl);
 	return ERR_PTR(error);
 }
@@ -3251,6 +3214,9 @@ void gcnfb_destroy(struct vi_ctl *ctl)
 		first_vi_ctl = NULL;
 #endif
 
+	if (ctl->cpufreq_registered)
+		cpufreq_unregister_notifier(&ctl->cpufreq_nb,
+					    CPUFREQ_TRANSITION_NOTIFIER);
 	vi_enable_interrupts(ctl, 0);
 	free_irq(ctl->irq, ctl);
 	free_irq(ctl->pe_irq, ctl);
@@ -3261,6 +3227,8 @@ void gcnfb_destroy(struct vi_ctl *ctl)
 			     ctl->indirect_map_dma, DMA_TO_DEVICE);
 	dma_free_noncoherent(dev, ctl->rgb_fb_size, ctl->rgb_fb,
 			     ctl->rgb_fb_dma, DMA_TO_DEVICE);
-	dma_free_coherent(dev, ctl->xfb_size, ctl->xfb, ctl->xfb_dma);
+	vifb_xfb_free(ctl, ctl->xfb_size, ctl->xfb, ctl->xfb_dma);
+	if (ctl->xfb_pool)
+		of_reserved_mem_device_release(dev);
 	kfree(ctl);
 }
