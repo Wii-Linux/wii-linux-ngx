@@ -28,6 +28,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mtd/rawnand.h>
+#include <asm/hlwd-ahb.h>
 #include <linux/nintendo-nand-ecc.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -237,6 +238,7 @@ static int hlwd_nand_do_read(struct nand_chip *chip, u8 *buf, bool want_oob,
 	ret = hlwd_nand_command(h, NAND_CMD_READSTART, 0,
 			        NAND_CTRL_WAIT | NAND_CTRL_RD | NAND_CTRL_ECC,
 			        PAGE_BYTES + OOB_BYTES);
+	hlwd_ahb_flush_from(HLWD_AHB_NAND);
 
 	if (direct)
 		dma_unmap_single(h->dev, dma, PAGE_BYTES, DMA_FROM_DEVICE);
@@ -313,6 +315,7 @@ static int hlwd_program(struct nand_chip *chip, const u8 *buf, int page,
 	hlwd_nand_write(h, NAND_ADDR1, oob_only ? PAGE_BYTES : 0);
 	hlwd_nand_write(h, NAND_ADDR2, page);
 	hlwd_nand_dma(h, dma);
+	hlwd_ahb_flush_to(HLWD_AHB_NAND);
 	ret = hlwd_nand_command(h, NAND_CMD_SEQIN, 0x1f, NAND_CTRL_WR,
 			   oob_only ? OOB_BYTES : PAGE_BYTES + OOB_BYTES);
 	if (direct)
