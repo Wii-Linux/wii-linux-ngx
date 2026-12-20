@@ -330,19 +330,15 @@ static struct proto_ops algif_skcipher_ops_nokey = {
 	.poll		=	af_alg_poll,
 };
 
-static void *skcipher_bind(const char *name)
+static void *skcipher_bind(const char *name, u32 type, u32 mask)
 {
-	u32 mask = AF_ALG_CRYPTOAPI_MASK;
 	int err;
 
 	err = af_alg_check_restriction(name, skcipher_allowlist);
 	if (err)
 		return ERR_PTR(err);
 
-	if (strcmp(name, "cbc(paes)") == 0)
-		mask = 0;
-
-	return crypto_alloc_skcipher(name, 0, mask);
+	return crypto_alloc_skcipher(name, type, mask);
 }
 
 static void skcipher_release(void *private)

@@ -398,7 +398,7 @@ static struct proto_ops algif_hash_ops_nokey = {
 	.accept		=	hash_accept_nokey,
 };
 
-static void *hash_bind(const char *name)
+static void *hash_bind(const char *name, u32 type, u32 mask)
 {
 	int err;
 
@@ -406,7 +406,7 @@ static void *hash_bind(const char *name)
 	if (err)
 		return ERR_PTR(err);
 
-	return crypto_alloc_ahash(name, 0, AF_ALG_CRYPTOAPI_MASK);
+	return crypto_alloc_ahash(name, type, mask);
 }
 
 static void hash_release(void *private)

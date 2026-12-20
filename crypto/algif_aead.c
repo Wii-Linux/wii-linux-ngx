@@ -347,7 +347,7 @@ static struct proto_ops algif_aead_ops_nokey = {
 	.poll		=	af_alg_poll,
 };
 
-static void *aead_bind(const char *name)
+static void *aead_bind(const char *name, u32 type, u32 mask)
 {
 	int err;
 
@@ -355,7 +355,7 @@ static void *aead_bind(const char *name)
 	if (err)
 		return ERR_PTR(err);
 
-	return crypto_alloc_aead(name, 0, AF_ALG_CRYPTOAPI_MASK);
+	return crypto_alloc_aead(name, type, mask);
 }
 
 static void aead_release(void *private)
