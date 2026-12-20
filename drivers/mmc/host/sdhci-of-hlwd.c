@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/mmc/host.h>
+#include <asm/hlwd-ahb.h>
 #include "sdhci-pltfm.h"
 
 /*
@@ -48,6 +49,39 @@ static void sdhci_hlwd_writeb(struct sdhci_host *host, u8 val, int reg)
 	udelay(SDHCI_HLWD_WRITE_DELAY);
 }
 
+struct sdhci_hlwd_priv {
+	enum hlwd_ahb_client client;
+};
+
+/*
+ * The controller reads and writes memory through AHB buffers that nothing
+ * keeps coherent.  Invalidate its read buffer before it fetches data to
+ * write to the card, and flush its write buffer before the CPU looks at data
+ * it read from the card.
+ */
+static void sdhci_hlwd_request(struct mmc_host *mmc, struct mmc_request *mrq)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_hlwd_priv *priv = sdhci_pltfm_priv(pltfm_host);
+
+	if (mrq->data && (mrq->data->flags & MMC_DATA_WRITE))
+		hlwd_ahb_flush_to(priv->client);
+
+	sdhci_request(mmc, mrq);
+}
+
+static u32 sdhci_hlwd_irq(struct sdhci_host *host, u32 intmask)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_hlwd_priv *priv = sdhci_pltfm_priv(pltfm_host);
+
+	if (intmask & (SDHCI_INT_DATA_END | SDHCI_INT_DMA_END))
+		hlwd_ahb_flush_from(priv->client);
+
+	return intmask;
+}
+
 /*
  * SD needs a small delay or else init fails with -84, but SDIO has no such
  * problem.
@@ -62,6 +96,7 @@ static const struct sdhci_ops sdhci_hlwd_ops = {
 	.set_clock = sdhci_set_clock,
 	.set_bus_width = sdhci_set_bus_width,
 	.reset = sdhci_reset,
+	.irq = sdhci_hlwd_irq,
 	.set_uhs_signaling = sdhci_set_uhs_signaling,
 };
 
@@ -75,6 +110,7 @@ static const struct sdhci_ops sdhci_hlwd_sdio_ops = {
 	.set_clock = sdhci_set_clock,
 	.set_bus_width = sdhci_set_bus_width,
 	.reset = sdhci_reset,
+	.irq = sdhci_hlwd_irq,
 	.set_uhs_signaling = sdhci_set_uhs_signaling,
 };
 
@@ -99,12 +135,19 @@ static const struct sdhci_pltfm_data sdhci_hlwd_sdio_pdata = {
 static int sdhci_hlwd_probe(struct platform_device *pdev)
 {
 	bool sdio = of_node_name_eq(pdev->dev.of_node, "sdio");
+	struct sdhci_pltfm_host *pltfm_host;
+	struct sdhci_hlwd_priv *priv;
 	struct sdhci_host *host;
 
 	host = sdhci_pltfm_init(pdev, sdio ? &sdhci_hlwd_sdio_pdata :
-					     &sdhci_hlwd_pdata, 0);
+					     &sdhci_hlwd_pdata, sizeof(*priv));
 	if (IS_ERR(host))
 		return PTR_ERR(host);
+
+	pltfm_host = sdhci_priv(host);
+	priv = sdhci_pltfm_priv(pltfm_host);
+	priv->client = sdio ? HLWD_AHB_SD1 : HLWD_AHB_SD0;
+	host->mmc_host_ops.request = sdhci_hlwd_request;
 
 	sdhci_get_property(pdev);
 
