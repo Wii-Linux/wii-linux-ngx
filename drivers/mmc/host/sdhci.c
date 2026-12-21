@@ -682,10 +682,13 @@ static int sdhci_pre_dma_transfer(struct sdhci_host *host,
 						  host->bounce_buffer, length);
 			}
 		}
-		/* Switch ownership to the DMA */
+		/*
+		 * Switch ownership to the DMA. Only sync the bytes this request
+		 * uses as syncing the whole buffer is slow without coherent DMA.
+		 */
 		dma_sync_single_for_device(mmc_dev(host->mmc),
 					   host->bounce_addr,
-					   host->bounce_buffer_size,
+					   length,
 					   mmc_get_dma_dir(data));
 		/* Just a dummy value */
 		sg_count = 1;
@@ -3122,7 +3125,7 @@ void sdhci_request_done_dma(struct sdhci_host *host, struct mmc_request *mrq)
 				}
 				dma_sync_single_for_cpu(mmc_dev(host->mmc),
 							host->bounce_addr,
-							host->bounce_buffer_size,
+							data->blksz * data->blocks,
 							DMA_FROM_DEVICE);
 				sg_copy_from_buffer(data->sg,
 						    data->sg_len,
@@ -3132,7 +3135,7 @@ void sdhci_request_done_dma(struct sdhci_host *host, struct mmc_request *mrq)
 				/* No copying, just switch ownership */
 				dma_sync_single_for_cpu(mmc_dev(host->mmc),
 							host->bounce_addr,
-							host->bounce_buffer_size,
+							data->blksz * data->blocks,
 							mmc_get_dma_dir(data));
 			}
 		} else {
