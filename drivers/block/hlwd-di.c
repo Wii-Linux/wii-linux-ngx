@@ -92,6 +92,8 @@
 #define DI_MEDIA_RETRY_MS		250
 #define DI_EJECT_PULSE_MS		100
 #define WII_SL_DISC_SIZE		4699979776ULL
+#define GC_DISC_SIZE			1459978240ULL	/* 712,880 blocks */
+#define GC_DISC_MAGIC			0xc2339f3d
 
 #define HW_CTRL_COMPATIBLE		"nintendo,hollywood-control"
 #define HW_CTRL_RESETS			0x94
@@ -106,7 +108,9 @@ struct di_inquiry_response {
 };
 
 struct di_disc_id {
-	u8 bytes[32];
+	u8 bytes[24];		/* game and maker code, disc number, ... */
+	__be32 wii_magic;	/* 0x5d1c9ea3 on Wii discs */
+	__be32 gc_magic;	/* GC_DISC_MAGIC on GameCube discs */
 };
 
 struct di_phys_format_info {
@@ -147,6 +151,7 @@ struct hlwd_di {
 	u32 last_cvr;
 	u32 drive_date;
 	u64 media_size;
+	u64 fallback_size;	/* when the drive won't give the disc's size */
 
 	void *dma_buf;
 	dma_addr_t dma_addr;
@@ -384,6 +389,13 @@ static enum di_media_state di_classify_probe(int read_id_ret, u32 status,
 	return DI_MEDIA_UNKNOWN;
 }
 
+static void di_use_fallback_size(struct hlwd_di *di, u64 *size)
+{
+	*size = di->fallback_size;
+	dev_info(di->dev, "using fallback %s size: %llu bytes\n",
+		 *size == GC_DISC_SIZE ? "GameCube" : "Wii single-layer", *size);
+}
+
 static int di_read_disc_size_locked(struct hlwd_di *di, u64 *size)
 {
 	struct di_phys_format_info *info = di->dma_buf;
@@ -394,18 +406,14 @@ static int di_read_disc_size_locked(struct hlwd_di *di, u64 *size)
 	ret = di_do_cmd(di, DI_CMD_READ_PHYSINFO, 0, 0, sizeof(*info),
 			DI_TIMEOUT_MEDIA_US);
 	if (ret) {
-		*size = WII_SL_DISC_SIZE;
-		dev_info(di->dev, "using fallback Wii single-layer size: %llu bytes\n",
-			 *size);
+		di_use_fallback_size(di, size);
 		return 0;
 	}
 
 	first = be32_to_cpu(info->first_data_psn);
 	last = be32_to_cpu(info->last_data_psn);
 	if (last < first || (!di->using_dvdr_read && !first && !last)) {
-		*size = WII_SL_DISC_SIZE;
-		dev_info(di->dev, "using fallback Wii single-layer size: %llu bytes\n",
-			 *size);
+		di_use_fallback_size(di, size);
 		return 0;
 	}
 
@@ -551,6 +559,7 @@ again:
 	if (media == DI_MEDIA_DVDR_REJECTED) {
 		dev_info(di->dev, "DVD-R read commands required\n");
 		di->using_dvdr_read = true;
+		di->fallback_size = WII_SL_DISC_SIZE;
 		ret = di_validate_media_read_locked(di);
 		if (ret)
 			goto err_clear;
@@ -559,6 +568,14 @@ again:
 
 	if (media == DI_MEDIA_ORIGINAL) {
 		di->using_dvdr_read = false;
+		/*
+		 * The drive won't give the size of a Wii or GameCube disc so
+		 * use the disc ID. Check it now as validation reuses its buffer.
+		 */
+		if (be32_to_cpu(disc_id->gc_magic) == GC_DISC_MAGIC)
+			di->fallback_size = GC_DISC_SIZE;
+		else
+			di->fallback_size = WII_SL_DISC_SIZE;
 		ret = di_validate_media_read_locked(di);
 		if (ret)
 			goto err_clear;
