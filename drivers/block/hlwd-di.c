@@ -96,6 +96,8 @@
 #define HW_CTRL_COMPATIBLE		"nintendo,hollywood-control"
 #define HW_CTRL_RESETS			0x94
 #define HW_RESETS_RSTB_DIRSTB		BIT(10)
+#define HW_CTRL_COMPAT			0x80	/* HW_COMPAT (0x0d800180) */
+#define HW_COMPAT_DVDVIDEO		BIT(21)
 
 struct di_inquiry_response {
 	__be32 unk;
@@ -1032,6 +1034,19 @@ static void __iomem *hlwd_di_iomap_compatible(const char *compatible)
 	return base;
 }
 
+/*
+ * While HW_COMPAT's DVDVIDEO bit is set, a 0xD0 or 0xD1 command keeps the
+ * upper 16 bits of the command before it. DVD reads then reach the drive as
+ * some other command and fail. Whatever ran before Linux may have set it.
+ */
+static void di_clear_dvdvideo(struct hlwd_di *di)
+{
+	u32 val = ioread32be(di->ctrl + HW_CTRL_COMPAT);
+
+	if (val & HW_COMPAT_DVDVIDEO)
+		iowrite32be(val & ~HW_COMPAT_DVDVIDEO, di->ctrl + HW_CTRL_COMPAT);
+}
+
 static int hlwd_di_probe(struct platform_device *pdev)
 {
 	struct queue_limits lim = {
@@ -1070,6 +1085,8 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV,
 				     "missing %s node for reset control\n",
 				     HW_CTRL_COMPATIBLE);
+
+	di_clear_dvdvideo(di);
 
 	di->di_spin_gpio = devm_gpiod_get_optional(dev, "di-spin",
 						   GPIOD_OUT_LOW);
