@@ -102,6 +102,7 @@ static int gcnmc_transfer(struct gcnmc *mc, unsigned int cmdlen,
 /* Memory Card commands, from Dolphin */
 #define MC_CMD_READARRAY        0x52
 #define MC_CMD_READSTATUS       0x83
+#define MC_CMD_CLEARSTATUS      0x89
 #define MC_CMD_SECTORERASE      0xF1
 #define MC_CMD_PAGEPROGRAM      0xF2
 
@@ -605,6 +606,14 @@ static s32 raw_read_status(struct gcnmc *mc, u8 *status)
 	return ret;
 }
 
+/* Without this, some cards still report the end of the previous command. */
+static s32 raw_clear_status(struct gcnmc *mc)
+{
+	mc->cmd[0] = MC_CMD_CLEARSTATUS;
+
+	return gcnmc_transfer(mc, 1, 0, NULL, NULL, 0);
+}
+
 /*
  * Completion polling belongs after erase/program, as in the raw test.
  * The card can report 0xc1 immediately after a successful unlock.
@@ -640,12 +649,22 @@ static s32 raw_sector_erase(struct gcnmc *mc, u32 addr)
 	u8 *cmd = mc->cmd;
 	int ret;
 
+	ret = raw_clear_status(mc);
+	if (ret)
+		return ret;
+
 	cmd[0] = MC_CMD_SECTORERASE;
 	cmd[1] = (u8)((addr >> 17) & 0xff);
 	cmd[2] = (u8)((addr >> 9) & 0xff);
 
 	ret = gcnmc_transfer(mc, 3, 0, NULL, NULL, 0);
 	if (ret) return ret;
+
+	/*
+	 * Some cards never report that they're done if the status is read
+	 * while they're still erasing.
+	 */
+	usleep_range(10000, 11000);
 	return raw_wait_ready(mc, 2000);
 }
 
@@ -655,6 +674,10 @@ static s32 raw_page_program(struct gcnmc *mc, u32 addr, const void *buffer, u32 
 	int ret;
 
 	if (len > RAW_PAGE_SIZE) len = RAW_PAGE_SIZE; /* hardware buffer limit */
+
+	ret = raw_clear_status(mc);
+	if (ret)
+		return ret;
 
 	cmd[0] = MC_CMD_PAGEPROGRAM;
 	raw_addr_bytes(addr, &cmd[1]);
