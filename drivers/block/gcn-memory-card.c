@@ -59,6 +59,7 @@
 #include <linux/unaligned.h>
 
 #define RAW_PAGE_SIZE 128
+#define RAW_READ_SIZE 512
 #define RAW_BLOCK_SIZE 8192
 
 struct gcnmc {
@@ -560,8 +561,10 @@ static const u32 card_latency_table[8] = {
  * A ReadArray or PageProgram address increments only its low 9 bits as bytes
  * are clocked in/out, wrapping at a 512-byte boundary rather than advancing
  * to the next one.  So, each transaction here re-sends the full 4-byte
- * address and stays within a single 128-byte page, never spanning that
- * 512-byte wrap.
+ * address and never spans that 512-byte wrap.
+ *
+ * Some cards ignore the low 9 bits of a ReadArray address and always start at
+ * the 512-byte boundary.  Always read the full 512 bytes.
  */
 
 
@@ -673,12 +676,12 @@ static int gcnmc_read(struct gcnmc *mc, u32 addr, u8 *buf, u32 len)
 	int ret;
 
 	while (len) {
-		ret = raw_read(mc, addr, buf, RAW_PAGE_SIZE);
+		ret = raw_read(mc, addr, buf, RAW_READ_SIZE);
 		if (ret)
 			return ret;
-		addr += RAW_PAGE_SIZE;
-		buf += RAW_PAGE_SIZE;
-		len -= RAW_PAGE_SIZE;
+		addr += RAW_READ_SIZE;
+		buf += RAW_READ_SIZE;
+		len -= RAW_READ_SIZE;
 	}
 	return 0;
 }
