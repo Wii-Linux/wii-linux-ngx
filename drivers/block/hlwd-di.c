@@ -239,17 +239,23 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 	return 0;
 }
 
-static int di_get_status_raw(struct hlwd_di *di, u32 *status)
+static int di_get_status_timeout(struct hlwd_di *di, u32 *status,
+				 unsigned long timeout_us)
 {
 	int ret;
 
 	di_write(di, DI_IMMBUF, 0);
-	ret = di_do_cmd(di, DI_CMD_GET_STATUS, 0, 0, 0, DI_TIMEOUT_STATUS_US);
+	ret = di_do_cmd(di, DI_CMD_GET_STATUS, 0, 0, 0, timeout_us);
 	if (ret)
 		return ret;
 
 	*status = di_read(di, DI_IMMBUF);
 	return 0;
+}
+
+static int di_get_status_raw(struct hlwd_di *di, u32 *status)
+{
+	return di_get_status_timeout(di, status, DI_TIMEOUT_STATUS_US);
 }
 
 static bool di_status_is_no_disc(u32 status)
@@ -597,7 +603,6 @@ static int di_wait_for_status_locked(struct hlwd_di *di, const char *ctx,
 
 static int di_reset_locked(struct hlwd_di *di)
 {
-	unsigned int attempt;
 	u32 val, status;
 	int ret;
 
@@ -619,14 +624,13 @@ static int di_reset_locked(struct hlwd_di *di)
 	di_write(di, DI_SR, (di_read(di, DI_SR) & DI_SR_INTMASKS) | DI_SR_INTS);
 	di_write(di, DI_CVR, di_read(di, DI_CVR) | DI_CVR_CVRINT);
 
-	for (attempt = 0; attempt < 5; attempt++) {
-		ret = di_get_status_raw(di, &status);
-		if (ret != -ETIMEDOUT)
-			return ret;
+	/* a drive with a disc in it only answers once the disc has spun up */
+	ret = di_get_status_timeout(di, &status, DI_TIMEOUT_MEDIA_US);
+	if (ret == -ETIMEDOUT) {
+		dev_err(di->dev, "drive did not respond after reset\n");
+		return -ENODEV;
 	}
-
-	dev_err(di->dev, "drive did not respond after reset\n");
-	return -ENODEV;
+	return ret;
 }
 
 static int di_unwedge_locked(struct hlwd_di *di)
