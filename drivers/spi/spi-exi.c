@@ -116,6 +116,10 @@ struct exi_regs {
 #define EXI_SD_R1_IDLE       BIT(0)
 #define EXI_SD_R1_BUSY       BIT(7)
 
+/* A memory card's ID holds its size and in bits 8-10 its read latency */
+#define EXI_ID_MC_SIZE       0xfc
+#define EXI_ID_MC_LATENCY    0x700
+
 /* let a freshly inserted device settle before probing it, as libogc does */
 #define EXI_HOTPLUG_SETTLE_MS 300
 /* EXTINT only reports removal, so insertion has to be polled for */
@@ -780,6 +784,9 @@ static void exi_set_device_mode(struct exi_spi *exi,
 static struct exi_id_entry *exi_id_to_entry(u32 id)
 {
 	struct exi_id_entry *ent = exi_id_table;
+
+	if (!(id & ~(EXI_ID_MC_SIZE | EXI_ID_MC_LATENCY)))
+		id &= EXI_ID_MC_SIZE;
 
 	while (ent->name) {
 		if (ent->id == id)
