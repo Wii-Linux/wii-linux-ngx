@@ -80,6 +80,8 @@
 #define DI_STATUS_GET_ERR(status)	((status) & 0x00ffffff)
 
 #define DVD_BLOCK_SIZE			2048
+#define DVD_PSN_MASK			0xffffff
+#define DVD_OPPOSITE_TRACK_PATH		BIT(4)	/* in disc_structure */
 #define ISO9660_PVD_SECTOR		16
 #define ISO9660_VOLUME_SPACE_SIZE	80
 #define DI_DMA_BUF_SIZE		(32 * 1024)
@@ -121,7 +123,8 @@ struct di_phys_format_info {
 	u8 recording_density;
 	__be32 first_data_psn;
 	__be32 last_data_psn;
-	u8 pad[2036];
+	__be32 layer0_end_psn;
+	u8 pad[2032];
 } __packed;
 
 enum di_media_state {
@@ -410,7 +413,7 @@ static void di_use_fallback_size(struct hlwd_di *di, u64 *size)
 static int di_read_disc_size_locked(struct hlwd_di *di, u64 *size)
 {
 	struct di_phys_format_info *info = di->dma_buf;
-	u32 first, last;
+	u32 first, last, layer0_end, layer1_start, blocks;
 	int ret;
 
 	memset(info, 0, sizeof(*info));
@@ -428,7 +431,22 @@ static int di_read_disc_size_locked(struct hlwd_di *di, u64 *size)
 		return 0;
 	}
 
-	*size = (u64)(last - first + 1) * DVD_BLOCK_SIZE;
+	blocks = last - first + 1;
+
+	/*
+	 * On most dual-layer DVDs, the second layer runs back from the outer
+	 * edge. Its first sector number is the first layer's last one with all
+	 * 24 bits flipped. Don't count the sector numbers in between since no
+	 * sector has them.
+	 */
+	layer0_end = be32_to_cpu(info->layer0_end_psn);
+	layer1_start = layer0_end ^ DVD_PSN_MASK;
+	if ((info->disc_structure & DVD_OPPOSITE_TRACK_PATH) &&
+	    first <= layer0_end && layer0_end < layer1_start &&
+	    layer1_start <= last)
+		blocks -= layer1_start - layer0_end - 1;
+
+	*size = (u64)blocks * DVD_BLOCK_SIZE;
 	dev_info(di->dev, "disc format first PSN=%08x last PSN=%08x size=%llu\n",
 		 first, last, *size);
 	return 0;
