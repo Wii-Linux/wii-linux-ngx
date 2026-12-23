@@ -1224,6 +1224,13 @@ static void vi_enable_scanout(struct vi_ctl *ctl)
 	out_be16(ctl->io_base + VI_DCR, vi_dcr_set_enb(dcr, 1));
 }
 
+static void vi_disable_scanout(struct vi_ctl *ctl)
+{
+	u16 dcr = in_be16(ctl->io_base + VI_DCR);
+
+	out_be16(ctl->io_base + VI_DCR, vi_dcr_set_enb(dcr, 0));
+}
+
 /*
  * Set the address from where the video encoder will display data on screen.
  */
@@ -3794,7 +3801,7 @@ static void vifb_of_remove(struct platform_device *odev)
 	free_irq(ctl->irq, &odev->dev);
 	free_irq(ctl->pe_irq, &odev->dev);
 	unregister_framebuffer(info);
-	out_be16(ctl->io_base + VI_DCR, vi_dcr_enb(0));
+	vi_disable_scanout(ctl);
 	fb_dealloc_cmap(&info->cmap);
 	dma_free_noncoherent(&odev->dev, GX_FIFO_SIZE, ctl->fifo,
 			     ctl->fifo_dma, DMA_BIDIRECTIONAL);
@@ -3822,12 +3829,11 @@ static void vifb_of_shutdown(struct platform_device *odev)
 {
 	struct fb_info *info = dev_get_drvdata(&odev->dev);
 	struct vi_ctl *ctl = info->par;
-	void __iomem *io_base = ctl->io_base;
 
 	vi_enable_interrupts(ctl, 0);
 	synchronize_irq(ctl->irq);
 	vi_reset_video(ctl);
-	out_be16(io_base + VI_DCR, vi_dcr_enb(0));
+	vi_disable_scanout(ctl);
 
 	return;
 }
