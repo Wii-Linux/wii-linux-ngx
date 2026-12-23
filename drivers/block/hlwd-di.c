@@ -92,6 +92,7 @@
 #define DI_MEDIA_RETRY_MS		250
 #define DI_EJECT_PULSE_MS		100
 #define WII_SL_DISC_SIZE		4699979776ULL
+#define WII_DL_DISC_SIZE		8511160320ULL	/* 4,155,840 blocks */
 #define GC_DISC_SIZE			1459978240ULL	/* 712,880 blocks */
 #define GC_DISC_MAGIC			0xc2339f3d
 
@@ -393,7 +394,9 @@ static void di_use_fallback_size(struct hlwd_di *di, u64 *size)
 {
 	*size = di->fallback_size;
 	dev_info(di->dev, "using fallback %s size: %llu bytes\n",
-		 *size == GC_DISC_SIZE ? "GameCube" : "Wii single-layer", *size);
+		 *size == GC_DISC_SIZE ? "GameCube" :
+		 *size == WII_DL_DISC_SIZE ? "Wii dual-layer" :
+		 "Wii single-layer", *size);
 }
 
 static int di_read_disc_size_locked(struct hlwd_di *di, u64 *size)
@@ -579,6 +582,15 @@ again:
 		ret = di_validate_media_read_locked(di);
 		if (ret)
 			goto err_clear;
+		/*
+		 * The ID doesn't say how many layers a Wii disc has, so try to
+		 * read the last block of the second layer. That only works on a
+		 * dual-layer disc.
+		 */
+		if (di->fallback_size == WII_SL_DISC_SIZE &&
+		    !di_read_raw_locked(di, DVD_BLOCK_SIZE,
+					WII_DL_DISC_SIZE - DVD_BLOCK_SIZE))
+			di->fallback_size = WII_DL_DISC_SIZE;
 		return di_register_media_locked(di);
 	}
 
