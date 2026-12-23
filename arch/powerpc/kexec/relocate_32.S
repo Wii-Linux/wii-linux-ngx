@@ -9,6 +9,8 @@
  */
 
 #include <linux/objtool.h>
+#include <asm/cputable.h>
+#include <asm/feature-fixups.h>
 #include <asm/reg.h>
 #include <asm/page.h>
 #include <asm/mmu.h>
@@ -483,7 +485,10 @@ ppc44x_map_done:
 	isync
 	sync
 
+	li	r3, 0 /* not all CPUs have a PIR, e.g. the 750CL traps on it */
+BEGIN_FTR_SECTION
 	mfspr	r3, SPRN_PIR /* current core we are running on */
+END_FTR_SECTION_IFSET(CPU_FTR_HAS_PIR)
 	mr	r4, r5 /* load physical address of chunk called */
 
 	/* jump to the entry point, usually the setup routine */
