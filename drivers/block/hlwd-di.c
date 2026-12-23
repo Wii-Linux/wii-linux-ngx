@@ -7,16 +7,19 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/cdrom.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
 #include <linux/highmem.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/minmax.h>
@@ -91,6 +94,7 @@
 #define DI_TIMEOUT_READ_US		(30 * USEC_PER_SEC)
 #define DI_MEDIA_SETTLE_MS		1500
 #define DI_MEDIA_POLL_MS		200
+#define DI_CMD_RECHECK_MS		50
 #define DI_MEDIA_RETRY_MS		250
 #define DI_EJECT_PULSE_MS		100
 #define WII_SL_DISC_SIZE		4699979776ULL
@@ -159,6 +163,9 @@ struct hlwd_di {
 
 	void *dma_buf;
 	dma_addr_t dma_addr;
+
+	struct completion cmd_done;	/* a transfer or error interrupt came */
+	atomic_t irq_sr;		/* DI_SR interrupt bits the handler acked */
 };
 
 static int hlwd_di_major;
@@ -198,6 +205,40 @@ static int di_wait_idle(struct hlwd_di *di, unsigned long timeout_us)
 	return 0;
 }
 
+/*
+ * Wait for a command to finish. The transfer complete and error interrupts
+ * wake us as soon as it does. DI_CR is checked again every 50 ms in case an
+ * interrupt goes missing.
+ */
+static int di_wait_done(struct hlwd_di *di, unsigned long timeout_us)
+{
+	ktime_t timeout = ktime_add_us(ktime_get(), timeout_us);
+
+	while (di_read(di, DI_CR) & DI_CR_TSTART) {
+		if (ktime_after(ktime_get(), timeout))
+			return -ETIMEDOUT;
+		wait_for_completion_timeout(&di->cmd_done,
+					    msecs_to_jiffies(DI_CMD_RECHECK_MS));
+	}
+
+	return 0;
+}
+
+static irqreturn_t hlwd_di_irq(int irq, void *data)
+{
+	struct hlwd_di *di = data;
+	u32 sr = di_read(di, DI_SR);
+	u32 pending = sr & (sr << 1) & DI_SR_INTS;	/* raised and unmasked */
+
+	if (!pending)
+		return IRQ_NONE;
+
+	di_write(di, DI_SR, (sr & DI_SR_INTMASKS) | pending);
+	atomic_or(pending, &di->irq_sr);
+	complete(&di->cmd_done);
+	return IRQ_HANDLED;
+}
+
 static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 		     size_t data_len, unsigned long timeout_us)
 {
@@ -212,6 +253,8 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 		return ret;
 
 	di_ack_sr(di, DI_SR_INTS);
+	atomic_set(&di->irq_sr, 0);
+	reinit_completion(&di->cmd_done);
 
 	if (data_len)
 		dma_sync_single_for_device(di->dev, di->dma_addr, data_len,
@@ -224,7 +267,7 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 	di_write(di, DI_LENGTH, data_len);
 	di_write(di, DI_CR, DI_CR_TSTART | (data_len ? DI_CR_DMA : 0));
 
-	ret = di_wait_idle(di, timeout_us);
+	ret = di_wait_done(di, timeout_us);
 	if (ret) {
 		/* the presence check expects to time out during spin-up */
 		if (timeout_us != DI_TIMEOUT_PRESENCE_US)
@@ -235,6 +278,7 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 
 	sr = di_read(di, DI_SR) & DI_SR_INTS;
 	di_ack_sr(di, sr);
+	sr |= atomic_read(&di->irq_sr);
 
 	if (data_len)
 		dma_sync_single_for_cpu(di->dev, di->dma_addr, data_len,
@@ -656,6 +700,12 @@ static int di_wait_for_status_locked(struct hlwd_di *di, const char *ctx,
 	return ret ?: -ETIMEDOUT;
 }
 
+/* Acknowledge old DI interrupts and unmask the ones di_do_cmd() waits for */
+static void di_unmask_irqs(struct hlwd_di *di)
+{
+	di_write(di, DI_SR, DI_SR_TCINTMASK | DI_SR_DEINTMASK | DI_SR_INTS);
+}
+
 static int di_reset_locked(struct hlwd_di *di)
 {
 	u32 val, status;
@@ -676,7 +726,7 @@ static int di_reset_locked(struct hlwd_di *di)
 	di_write(di, DI_SR, di_read(di, DI_SR) & ~(DI_SR_INTS | DI_SR_INTMASKS));
 	di_write(di, DI_CVR, di_read(di, DI_CVR) & ~(DI_CVR_CVRINTMASK |
 						     DI_CVR_CVRINT));
-	di_write(di, DI_SR, (di_read(di, DI_SR) & DI_SR_INTMASKS) | DI_SR_INTS);
+	di_unmask_irqs(di);
 	di_write(di, DI_CVR, di_read(di, DI_CVR) | DI_CVR_CVRINT);
 
 	/* a drive with a disc in it only answers once the disc has spun up */
@@ -714,7 +764,7 @@ static int di_check_presence_locked(struct hlwd_di *di)
 	u32 val;
 	int ret;
 
-	di_write(di, DI_SR, DI_SR_INTS);
+	di_unmask_irqs(di);
 	di_write(di, DI_CVR, DI_CVR_CVRINT);
 
 	ret = di_do_cmd(di, DI_CMD_INQUIRY, 0,
@@ -1137,6 +1187,7 @@ static int hlwd_di_probe(struct platform_device *pdev)
 	di->dev = dev;
 	di->vwii = of_machine_is_compatible("nintendo,vwii");
 	mutex_init(&di->lock);
+	init_completion(&di->cmd_done);
 	platform_set_drvdata(pdev, di);
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -1146,6 +1197,10 @@ static int hlwd_di_probe(struct platform_device *pdev)
 	di->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(di->regs))
 		return PTR_ERR(di->regs);
+
+	/* no DI interrupts until the drive is started */
+	di_write(di, DI_SR, DI_SR_INTS);
+	di_write(di, DI_CVR, DI_CVR_CVRINT);
 
 	di->ctrl = hlwd_di_iomap_compatible(HW_CTRL_COMPATIBLE);
 	if (!di->ctrl)
@@ -1176,6 +1231,13 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		goto err_iounmap_ctrl;
 	}
 	ret = devm_add_action_or_reset(dev, hlwd_di_free_dma_buf, di);
+	if (ret)
+		goto err_iounmap_ctrl;
+
+	ret = platform_get_irq(pdev, 0);
+	if (ret < 0)
+		goto err_iounmap_ctrl;
+	ret = devm_request_irq(dev, ret, hlwd_di_irq, 0, dev_name(dev), di);
 	if (ret)
 		goto err_iounmap_ctrl;
 
