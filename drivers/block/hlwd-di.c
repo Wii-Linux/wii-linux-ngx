@@ -1172,7 +1172,8 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		.io_min			= DVD_BLOCK_SIZE,
 		.dma_alignment		= 31,
 		.max_hw_sectors		= DI_DMA_BUF_SIZE >> SECTOR_SHIFT,
-		.max_segments		= 1,
+		/* reads go through dma_buf so the pages needn't be contiguous */
+		.max_segments		= DI_DMA_BUF_SIZE >> PAGE_SHIFT,
 		.max_segment_size	= DI_DMA_BUF_SIZE,
 		.features		= BLK_FEAT_ROTATIONAL,
 	};
