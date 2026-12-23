@@ -38,6 +38,50 @@ _zimage_start:
 _mmu_off:
 	/* MMU disabled */
 
+	/*
+	 * Some loaders (e.g. kexec) ignore our link address and put us lower in
+	 * memory. We aren't position independent, so move there before going on.
+	 */
+	bcl	20, 31, 1f
+1:
+	mflr	8
+	lis	9, 1b@ha
+	addi	9, 9, 1b@l
+	subf.	8, 9, 8		/* load address - link address */
+	bge	4f
+
+	lis	10, _start@ha
+	addi	10, 10, _start@l
+	lis	11, _edata@ha
+	addi	11, 11, _edata@l
+	subf	11, 10, 11	/* length */
+	add	12, 10, 8	/* source */
+	srwi	9, 11, 2
+	mtctr	9
+2:	/* copy backwards, as the two may overlap */
+	addi	11, 11, -4
+	lwzx	9, 12, 11
+	stwx	9, 10, 11
+	bdnz	2b
+
+	lis	11, _edata@ha
+	addi	11, 11, _edata@l
+3:
+	dcbst	0, 10
+	sync
+	icbi	0, 10
+	addi	10, 10, 0x20
+	cmplw	10, 11
+	blt	3b
+	sync
+	isync
+
+	lis	9, 4f@ha
+	addi	9, 9, 4f@l
+	mtctr	9
+	bctr
+4:
+
 	/* setup BATs */
 	isync
 	li      8, 0
