@@ -210,6 +210,10 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 
 	di_ack_sr(di, DI_SR_INTS);
 
+	if (data_len)
+		dma_sync_single_for_device(di->dev, di->dma_addr, data_len,
+					   DMA_FROM_DEVICE);
+
 	di_write(di, DI_CMDBUF0, cmdbuf0);
 	di_write(di, DI_CMDBUF1, cmdbuf1);
 	di_write(di, DI_CMDBUF2, cmdbuf2);
@@ -228,6 +232,10 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 
 	sr = di_read(di, DI_SR) & DI_SR_INTS;
 	di_ack_sr(di, sr);
+
+	if (data_len)
+		dma_sync_single_for_cpu(di->dev, di->dma_addr, data_len,
+					DMA_FROM_DEVICE);
 
 	if (sr & DI_SR_BRKINT)
 		return -EINTR;
@@ -1053,6 +1061,14 @@ static void hlwd_di_media_work(struct work_struct *work)
 	schedule_delayed_work(&di->media_work, msecs_to_jiffies(DI_MEDIA_POLL_MS));
 }
 
+static void hlwd_di_free_dma_buf(void *data)
+{
+	struct hlwd_di *di = data;
+
+	dma_free_noncoherent(di->dev, DI_DMA_BUF_SIZE, di->dma_buf,
+			     di->dma_addr, DMA_FROM_DEVICE);
+}
+
 static void __iomem *hlwd_di_iomap_compatible(const char *compatible)
 {
 	struct device_node *np;
@@ -1135,12 +1151,15 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		goto err_iounmap_ctrl;
 	}
 
-	di->dma_buf = dmam_alloc_coherent(dev, DI_DMA_BUF_SIZE, &di->dma_addr,
-					  GFP_KERNEL);
+	di->dma_buf = dma_alloc_noncoherent(dev, DI_DMA_BUF_SIZE, &di->dma_addr,
+					    DMA_FROM_DEVICE, GFP_KERNEL);
 	if (!di->dma_buf) {
 		ret = -ENOMEM;
 		goto err_iounmap_ctrl;
 	}
+	ret = devm_add_action_or_reset(dev, hlwd_di_free_dma_buf, di);
+	if (ret)
+		goto err_iounmap_ctrl;
 
 	ret = blk_mq_alloc_sq_tag_set(&di->tag_set, &hlwd_di_mq_ops, 1,
 				      BLK_MQ_F_BLOCKING);
