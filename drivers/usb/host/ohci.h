@@ -642,16 +642,19 @@ static inline u16 hc16_to_cpup (const struct ohci_hcd *ohci, const __hc16 *x)
 
 static inline u32 hc32_to_cpu (const struct ohci_hcd *ohci, const __hc32 x)
 {
+	__hc32 v = x;
+
+	/* GC/Wii PI can't do the sub-32-bit uncached loads GCC narrows this to */
+	if (IS_ENABLED(CONFIG_WII))
+		OPTIMIZER_HIDE_VAR(v);
 	return big_endian_desc(ohci) ?
-		be32_to_cpu((__force __be32)x) :
-		le32_to_cpu((__force __le32)x);
+		be32_to_cpu((__force __be32)v) :
+		le32_to_cpu((__force __le32)v);
 }
 
 static inline u32 hc32_to_cpup (const struct ohci_hcd *ohci, const __hc32 *x)
 {
-	return big_endian_desc(ohci) ?
-		be32_to_cpup((__force __be32 *)x) :
-		le32_to_cpup((__force __le32 *)x);
+	return hc32_to_cpu(ohci, *x);
 }
 
 /*-------------------------------------------------------------------------*/

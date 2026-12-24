@@ -843,16 +843,19 @@ static inline __hc32 cpu_to_hc32(const struct ehci_hcd *ehci, const u32 x)
 /* ehci to cpu */
 static inline u32 hc32_to_cpu(const struct ehci_hcd *ehci, const __hc32 x)
 {
+	__hc32 v = x;
+
+	/* GC/Wii PI can't do the sub-32-bit uncached loads GCC narrows this to */
+	if (IS_ENABLED(CONFIG_WII))
+		OPTIMIZER_HIDE_VAR(v);
 	return ehci_big_endian_desc(ehci)
-		? be32_to_cpu((__force __be32)x)
-		: le32_to_cpu((__force __le32)x);
+		? be32_to_cpu((__force __be32)v)
+		: le32_to_cpu((__force __le32)v);
 }
 
 static inline u32 hc32_to_cpup(const struct ehci_hcd *ehci, const __hc32 *x)
 {
-	return ehci_big_endian_desc(ehci)
-		? be32_to_cpup((__force __be32 *)x)
-		: le32_to_cpup((__force __le32 *)x);
+	return hc32_to_cpu(ehci, *x);
 }
 
 #else
@@ -866,12 +869,17 @@ static inline __hc32 cpu_to_hc32(const struct ehci_hcd *ehci, const u32 x)
 /* ehci to cpu */
 static inline u32 hc32_to_cpu(const struct ehci_hcd *ehci, const __hc32 x)
 {
-	return le32_to_cpu(x);
+	__hc32 v = x;
+
+	/* GC/Wii PI can't do the sub-32-bit uncached loads GCC narrows this to */
+	if (IS_ENABLED(CONFIG_WII))
+		OPTIMIZER_HIDE_VAR(v);
+	return le32_to_cpu(v);
 }
 
 static inline u32 hc32_to_cpup(const struct ehci_hcd *ehci, const __hc32 *x)
 {
-	return le32_to_cpup(x);
+	return hc32_to_cpu(ehci, *x);
 }
 
 #endif

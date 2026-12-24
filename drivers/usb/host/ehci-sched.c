@@ -837,6 +837,7 @@ static int qh_schedule(struct ehci_hcd *ehci, struct ehci_qh *qh)
 	int		status = 0;
 	unsigned	uframe;
 	unsigned	c_mask;
+	u32		info2;
 	struct ehci_qh_hw	*hw = qh->hw;
 	struct ehci_tt		*tt;
 
@@ -892,8 +893,8 @@ static int qh_schedule(struct ehci_hcd *ehci, struct ehci_qh *qh)
 			QH_SMASK;
 
 	/* reset S-frame and (maybe) C-frame masks */
-	hw->hw_info2 &= cpu_to_hc32(ehci, ~(QH_CMASK | QH_SMASK));
-	hw->hw_info2 |= cpu_to_hc32(ehci, qh->ps.cs_mask);
+	info2 = hc32_to_cpu(ehci, hw->hw_info2) & ~(QH_CMASK | QH_SMASK);
+	hw->hw_info2 = cpu_to_hc32(ehci, info2 | qh->ps.cs_mask);
 	reserve_release_intr_bandwidth(ehci, qh, 1);
 
 done:
