@@ -16,7 +16,10 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/syscore_ops.h>
+#include <linux/interrupt.h>
+#include <linux/moduleparam.h>
 #include <asm/io.h>
+#include <asm/irq_regs.h>
 
 #include "flipper-pic.h"
 
@@ -36,7 +39,14 @@
 
 #define FLIPPER_IMR		0x04
 
+#define FLIPPER_ESR		0x1c
+#define FLIPPER_ESR_CAUSE	0x7
+#define FLIPPER_ESR_XFER_SIZE	3
+#define FLIPPER_EAR		0x20
+
 #define FLIPPER_RESET		0x24
+
+#define FLIPPER_HWIRQ_PI_ERR	0
 
 /*
  * Only this driver writes the mask. Keep a copy of it so interrupts don't
@@ -189,6 +199,77 @@ unsigned int flipper_pic_get_irq(void)
 	irq = __ffs(irq_status);
 	return irq_find_mapping(flipper_irq_host, irq);
 }
+
+/*
+ * PI error reporting.
+ *
+ */
+
+/*
+ * Sub-word accesses to uncached memory are errors, and such a write corrupts
+ * the whole dword around it.
+ */
+static bool panic_on_xfer_size;
+module_param(panic_on_xfer_size, bool, 0644);
+MODULE_PARM_DESC(panic_on_xfer_size,
+		 "Panic on an unsupported transfer size PI error");
+
+static irqreturn_t flipper_pi_error(int irq, void *data)
+{
+	static const char * const causes[] = {
+		"no error",
+		"misaligned address",
+		"incorrect transfer type",
+		"unsupported transfer size",
+		"address out of range",
+		"write to ROM",
+		"read from PI FIFO",
+		"reserved",
+	};
+	void __iomem *io_base = data;
+	struct pt_regs *regs = get_irq_regs();
+	u32 esr, ear, cause;
+
+	esr = in_be32(io_base + FLIPPER_ESR);
+	ear = in_be32(io_base + FLIPPER_EAR);
+	cause = esr & FLIPPER_ESR_CAUSE;
+
+	/* the interrupt is asynchronous, so the PC is only a hint */
+	pr_err_ratelimited("PI error: %s (PIESR=0x%08x) at address 0x%08x, interrupted %pS (LR %pS)\n",
+			   causes[cause], esr, ear, (void *)regs->nip,
+			   (void *)regs->link);
+
+	if (panic_on_xfer_size && cause == FLIPPER_ESR_XFER_SIZE)
+		panic("PI error: %s at address 0x%08x", causes[cause], ear);
+
+	WARN_ONCE(1, "PI error: %s at address 0x%08x\n", causes[cause], ear);
+
+	return IRQ_HANDLED;
+}
+
+static int __init flipper_pi_error_init(void)
+{
+	unsigned int virq;
+	int retval;
+
+	if (!flipper_irq_host)
+		return 0;
+
+	virq = irq_create_mapping(flipper_irq_host, FLIPPER_HWIRQ_PI_ERR);
+	if (!virq) {
+		pr_err("failed to map the PI error interrupt\n");
+		return -ENODEV;
+	}
+
+	retval = request_irq(virq, flipper_pi_error,
+			     IRQF_NO_THREAD | IRQF_NO_SUSPEND, "pi-error",
+			     flipper_irq_host->host_data);
+	if (retval)
+		pr_err("failed to request the PI error interrupt: %d\n", retval);
+
+	return retval;
+}
+arch_initcall(flipper_pi_error_init);
 
 /*
  * Probe function.
