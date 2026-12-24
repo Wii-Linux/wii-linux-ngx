@@ -179,6 +179,33 @@ static void b43_sdio_remove(struct sdio_func *func)
 	sdio_set_drvdata(func, NULL);
 }
 
+static int b43_sdio_suspend(struct device *dev)
+{
+	return 0;
+}
+
+static int b43_sdio_resume(struct device *dev)
+{
+	struct sdio_func *func = dev_to_sdio_func(dev);
+	struct b43_sdio *sdio = sdio_get_drvdata(func);
+	int error;
+
+	/* The card may have lost power, and with it all of its setup. */
+	sdio_claim_host(func);
+	error = sdio_set_block_size(func, B43_SDIO_BLOCK_SIZE);
+	if (!error)
+		error = sdio_enable_func(func);
+	/* Forget the backplane window so that ssb programs it again */
+	sdio->ssb.sdio_sbaddr = 0;
+	sdio_release_host(func);
+
+	return error;
+}
+
+/* Without both of these the MMC core can't power cycle a non-removable card */
+static DEFINE_SIMPLE_DEV_PM_OPS(b43_sdio_pm_ops, b43_sdio_suspend,
+				b43_sdio_resume);
+
 static const struct sdio_device_id b43_sdio_ids[] = {
 	{ SDIO_DEVICE(SDIO_VENDOR_ID_BROADCOM, SDIO_DEVICE_ID_BROADCOM_NINTENDO_WII) },
 	{ SDIO_DEVICE(SDIO_VENDOR_ID_CGUYS, SDIO_DEVICE_ID_CGUYS_EW_CG1102GC) },
@@ -190,6 +217,9 @@ static struct sdio_driver b43_sdio_driver = {
 	.id_table	= b43_sdio_ids,
 	.probe		= b43_sdio_probe,
 	.remove		= b43_sdio_remove,
+	.drv		= {
+		.pm	= pm_sleep_ptr(&b43_sdio_pm_ops),
+	},
 };
 
 int b43_sdio_init(void)
