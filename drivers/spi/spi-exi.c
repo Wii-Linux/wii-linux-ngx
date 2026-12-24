@@ -116,6 +116,11 @@ struct exi_regs {
 #define EXI_SD_R1_IDLE       BIT(0)
 #define EXI_SD_R1_BUSY       BIT(7)
 
+/* let a freshly inserted device settle before probing it, as libogc does */
+#define EXI_HOTPLUG_SETTLE_MS 300
+/* EXTINT only reports removal, so insertion has to be polled for */
+#define EXI_HOTPLUG_POLL_MS   500
+
 #define EXI_DMA_ALIGN        0x1f
 #define EXI_DMA_MIN_LEN      (EXI_DMA_ALIGN + 1)
 
@@ -139,6 +144,7 @@ struct exi_channel {
 	bool selected[3];
 	bool clock_only[3];
 	enum exi_cs_mode cs_mode[3];
+	bool ext_present; /* cached EXT state, only empty slots get polled */
 	int num;
 };
 
@@ -146,7 +152,8 @@ struct exi_spi {
 	struct device *dev;
 	struct exi_regs __iomem *regs; /* EXI channel registers */
 	struct exi_channel channels[3];
-	struct work_struct hotplug_work;
+	struct delayed_work hotplug_work;
+	struct delayed_work poll_work;
 	unsigned long pending_hotplug;
 	int irq;
 };
@@ -1014,6 +1021,7 @@ static void exi_rescan_slot(struct exi_spi *exi,
 
 	if (exi_is_hotplug_slot(channel, cs)) {
 		present = exi_slot_present(exi, channel, cs);
+		exi->channels[channel].ext_present = present;
 
 		if (present) {
 			if (!exi->channels[channel].devices[cs])
@@ -1042,13 +1050,55 @@ static void exi_rescan_channel(struct exi_spi *exi, unsigned int channel)
 
 static void exi_hotplug_work(struct work_struct *work)
 {
-	struct exi_spi *exi = container_of(work, struct exi_spi, hotplug_work);
+	struct exi_spi *exi = container_of(to_delayed_work(work),
+					   struct exi_spi, hotplug_work);
 	unsigned int channel;
 
 	for (channel = 0; channel < 3; channel++) {
 		if (test_and_clear_bit(channel, &exi->pending_hotplug))
 			exi_rescan_slot(exi, channel, 0);
 	}
+}
+
+/* every new edge restarts the settle time */
+static void exi_queue_hotplug(struct exi_spi *exi)
+{
+	mod_delayed_work(system_percpu_wq, &exi->hotplug_work,
+			 msecs_to_jiffies(EXI_HOTPLUG_SETTLE_MS));
+}
+
+static void exi_queue_poll(struct exi_spi *exi)
+{
+	schedule_delayed_work(&exi->poll_work,
+			      msecs_to_jiffies(EXI_HOTPLUG_POLL_MS));
+}
+
+static void exi_poll_work(struct work_struct *work)
+{
+	struct exi_spi *exi = container_of(to_delayed_work(work),
+					   struct exi_spi, poll_work);
+	unsigned int channel;
+	bool hotplug = false;
+
+	for (channel = 0; channel < 3; channel++) {
+		struct exi_channel *ch = &exi->channels[channel];
+
+		/* check the cached state first, register reads are slow */
+		if (!exi_is_hotplug_slot(channel, 0) || ch->ext_present)
+			continue;
+
+		if (!exi_ext_present(ch))
+			continue;
+
+		ch->ext_present = true;
+		set_bit(channel, &exi->pending_hotplug);
+		hotplug = true;
+	}
+
+	if (hotplug)
+		exi_queue_hotplug(exi);
+
+	exi_queue_poll(exi);
 }
 
 static irqreturn_t exi_irq(int irq, void *data)
@@ -1081,13 +1131,15 @@ static irqreturn_t exi_irq(int irq, void *data)
 			continue;
 
 		exi_clear_ext(ch);
+		/* have the poll watch this slot again */
+		ch->ext_present = false;
 		set_bit(channel, &exi->pending_hotplug);
 		hotplug = true;
 		handled = true;
 	}
 
 	if (hotplug)
-		schedule_work(&exi->hotplug_work);
+		exi_queue_hotplug(exi);
 
 	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
@@ -1195,7 +1247,8 @@ static int exi_spi_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	exi->dev = &pdev->dev;
-	INIT_WORK(&exi->hotplug_work, exi_hotplug_work);
+	INIT_DELAYED_WORK(&exi->hotplug_work, exi_hotplug_work);
+	INIT_DELAYED_WORK(&exi->poll_work, exi_poll_work);
 
 	platform_set_drvdata(pdev, exi);
 
@@ -1259,6 +1312,8 @@ static int exi_spi_probe(struct platform_device *pdev)
 	for (i = 0; i < 3; i++)
 		exi_rescan_channel(exi, i);
 
+	exi_queue_poll(exi);
+
 	return 0;
 }
 
@@ -1269,7 +1324,8 @@ static void exi_spi_remove(struct platform_device *pdev)
 
 	dev_info(&pdev->dev, "Removing EXI SPI host\n");
 	disable_irq(exi->irq);
-	cancel_work_sync(&exi->hotplug_work);
+	cancel_delayed_work_sync(&exi->poll_work);
+	cancel_delayed_work_sync(&exi->hotplug_work);
 
 	for (channel = 0; channel < 3; channel++) {
 		for (cs = 0; cs < 3; cs++)
@@ -1295,7 +1351,8 @@ static int exi_spi_suspend(struct device *dev)
 	}
 
 	/* a rescan can't run against the hardware while it is off */
-	cancel_work_sync(&exi->hotplug_work);
+	cancel_delayed_work_sync(&exi->poll_work);
+	cancel_delayed_work_sync(&exi->hotplug_work);
 	return 0;
 }
 
@@ -1331,7 +1388,8 @@ static int exi_spi_resume(struct device *dev)
 	/* pick up anything inserted or removed in the meantime */
 	for (channel = 0; channel < 3; channel++)
 		set_bit(channel, &exi->pending_hotplug);
-	schedule_work(&exi->hotplug_work);
+	exi_queue_hotplug(exi);
+	exi_queue_poll(exi);
 
 	return 0;
 }
