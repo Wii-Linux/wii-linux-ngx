@@ -93,7 +93,8 @@
 #define DI_TIMEOUT_MEDIA_US		(30 * USEC_PER_SEC)
 #define DI_TIMEOUT_READ_US		(30 * USEC_PER_SEC)
 #define DI_MEDIA_SETTLE_MS		1500
-#define DI_MEDIA_POLL_MS		200
+#define DI_MEDIA_POLL_MS		2000	/* no interrupt tells when the cover opens */
+#define DI_COVER_IGNORE_MS		200	/* a drive reset looks like the cover closing */
 #define DI_CMD_RECHECK_MS		50
 #define DI_MEDIA_RETRY_MS		250
 #define DI_EJECT_PULSE_MS		100
@@ -157,6 +158,8 @@ struct hlwd_di {
 	bool media_changed;
 	bool vwii;
 	u32 last_cvr;
+	bool cover_closed;	/* an interrupt came since media_work last ran */
+	unsigned long cover_ignore;	/* no cover interrupts before this, in jiffies */
 	u32 drive_date;
 	u64 media_size;
 	u64 fallback_size;	/* when the drive won't give the disc's size */
@@ -164,6 +167,7 @@ struct hlwd_di {
 	void *dma_buf;
 	dma_addr_t dma_addr;
 
+	int irq;
 	struct completion cmd_done;	/* a transfer or error interrupt came */
 	atomic_t irq_sr;		/* DI_SR interrupt bits the handler acked */
 };
@@ -229,14 +233,32 @@ static irqreturn_t hlwd_di_irq(int irq, void *data)
 	struct hlwd_di *di = data;
 	u32 sr = di_read(di, DI_SR);
 	u32 pending = sr & (sr << 1) & DI_SR_INTS;	/* raised and unmasked */
+	u32 cvr = di_read(di, DI_CVR);
+	irqreturn_t ret = IRQ_NONE;
 
-	if (!pending)
-		return IRQ_NONE;
+	if (pending) {
+		di_write(di, DI_SR, (sr & DI_SR_INTMASKS) | pending);
+		atomic_or(pending, &di->irq_sr);
+		complete(&di->cmd_done);
+		ret = IRQ_HANDLED;
+	}
 
-	di_write(di, DI_SR, (sr & DI_SR_INTMASKS) | pending);
-	atomic_or(pending, &di->irq_sr);
-	complete(&di->cmd_done);
-	return IRQ_HANDLED;
+	/*
+	 * The cover closed so let media_work look now. Not before probe has
+	 * added the disk since probe may still fail.
+	 */
+	if ((cvr & DI_CVR_CVRINTMASK) && (cvr & DI_CVR_CVRINT)) {
+		di_write(di, DI_CVR, cvr);
+		if (time_after(jiffies, READ_ONCE(di->cover_ignore))) {
+			WRITE_ONCE(di->cover_closed, true);
+			if (READ_ONCE(di->disk_added))
+				mod_delayed_work(system_percpu_wq,
+						 &di->media_work, 0);
+		}
+		ret = IRQ_HANDLED;
+	}
+
+	return ret;
 }
 
 static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
@@ -700,10 +722,13 @@ static int di_wait_for_status_locked(struct hlwd_di *di, const char *ctx,
 	return ret ?: -ETIMEDOUT;
 }
 
-/* Acknowledge old DI interrupts and unmask the ones di_do_cmd() waits for */
+/* Acknowledge old interrupts and unmask the ones the driver waits for */
 static void di_unmask_irqs(struct hlwd_di *di)
 {
+	WRITE_ONCE(di->cover_ignore,
+		   jiffies + msecs_to_jiffies(DI_COVER_IGNORE_MS));
 	di_write(di, DI_SR, DI_SR_TCINTMASK | DI_SR_DEINTMASK | DI_SR_INTS);
+	di_write(di, DI_CVR, DI_CVR_CVRINTMASK | DI_CVR_CVRINT);
 }
 
 static int di_reset_locked(struct hlwd_di *di)
@@ -727,7 +752,6 @@ static int di_reset_locked(struct hlwd_di *di)
 	di_write(di, DI_CVR, di_read(di, DI_CVR) & ~(DI_CVR_CVRINTMASK |
 						     DI_CVR_CVRINT));
 	di_unmask_irqs(di);
-	di_write(di, DI_CVR, di_read(di, DI_CVR) | DI_CVR_CVRINT);
 
 	/* a drive with a disc in it only answers once the disc has spun up */
 	ret = di_get_status_timeout(di, &status, DI_TIMEOUT_MEDIA_US);
@@ -765,7 +789,6 @@ static int di_check_presence_locked(struct hlwd_di *di)
 	int ret;
 
 	di_unmask_irqs(di);
-	di_write(di, DI_CVR, DI_CVR_CVRINT);
 
 	ret = di_do_cmd(di, DI_CMD_INQUIRY, 0,
 			sizeof(struct di_inquiry_response),
@@ -1103,17 +1126,20 @@ static void hlwd_di_media_work(struct work_struct *work)
 {
 	struct hlwd_di *di = container_of(to_delayed_work(work), struct hlwd_di,
 					 media_work);
-	bool was_open, is_open;
+	bool changed, is_open;
 	u32 cvr;
 
 	mutex_lock(&di->lock);
 
+	/* the cover may have opened and closed since the last look */
+	changed = xchg(&di->cover_closed, false);
 	cvr = di_read(di, DI_CVR);
-	was_open = !!(di->last_cvr & DI_CVR_CVR);
 	is_open = !!(cvr & DI_CVR_CVR);
+	if ((cvr ^ di->last_cvr) & DI_CVR_CVR)
+		changed = true;
 	di->last_cvr = cvr;
 
-	if (was_open != is_open) {
+	if (changed) {
 		dev_info(di->dev, "cover %s\n", is_open ? "open" : "closed");
 		di->media_changed = true;
 		if (is_open) {
@@ -1235,10 +1261,15 @@ static int hlwd_di_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_iounmap_ctrl;
 
-	ret = platform_get_irq(pdev, 0);
-	if (ret < 0)
+	/* the interrupt handler may start media_work */
+	INIT_DELAYED_WORK(&di->media_work, hlwd_di_media_work);
+
+	di->irq = platform_get_irq(pdev, 0);
+	if (di->irq < 0) {
+		ret = di->irq;
 		goto err_iounmap_ctrl;
-	ret = devm_request_irq(dev, ret, hlwd_di_irq, 0, dev_name(dev), di);
+	}
+	ret = devm_request_irq(dev, di->irq, hlwd_di_irq, 0, dev_name(dev), di);
 	if (ret)
 		goto err_iounmap_ctrl;
 
@@ -1275,7 +1306,6 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		goto err_put_disk;
 	di->disk_added = true;
 
-	INIT_DELAYED_WORK(&di->media_work, hlwd_di_media_work);
 	schedule_delayed_work(&di->media_work,
 			      msecs_to_jiffies(DI_MEDIA_POLL_MS));
 
@@ -1295,6 +1325,7 @@ static void hlwd_di_remove(struct platform_device *pdev)
 {
 	struct hlwd_di *di = platform_get_drvdata(pdev);
 
+	disable_irq(di->irq);
 	cancel_delayed_work_sync(&di->media_work);
 	if (di->disk_added)
 		del_gendisk(di->disk);
