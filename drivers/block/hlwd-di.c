@@ -50,6 +50,7 @@
 #define DI_CMD_READ_DVDR		0xd0000000
 #define DI_CMD_READ_PHYSINFO		0xad000000
 #define DI_CMD_GET_STATUS		0xe0000000
+#define DI_CMD_STOP_MOTOR		0xe3000000
 
 #define DI_SR_BRK			BIT(0)
 #define DI_SR_DEINTMASK		BIT(1)
@@ -98,6 +99,7 @@
 #define DI_CMD_RECHECK_MS		50
 #define DI_MEDIA_RETRY_MS		250
 #define DI_EJECT_PULSE_MS		100
+#define DI_SPINDOWN_IDLE_MS		(5 * 60 * 1000)	/* stop the disc after this long unread */
 #define WII_SL_DISC_SIZE		4699979776ULL
 #define WII_DL_DISC_SIZE		8511160320ULL	/* 4,155,840 blocks */
 #define GC_DISC_SIZE			1459978240ULL	/* 712,880 blocks */
@@ -157,6 +159,8 @@ struct hlwd_di {
 	bool using_dvdr_read;
 	bool media_changed;
 	bool vwii;
+	bool motor_stopped;	/* the disc was stopped after DI_SPINDOWN_IDLE_MS unread */
+	unsigned long last_io;	/* jiffies of the last command that needed the disc */
 	u32 last_cvr;
 	bool cover_closed;	/* an interrupt came since media_work last ran */
 	unsigned long cover_ignore;	/* no cover interrupts before this, in jiffies */
@@ -601,6 +605,7 @@ static void di_set_capacity_locked(struct hlwd_di *di, u64 bytes)
 
 static void di_clear_media_locked(struct hlwd_di *di)
 {
+	di->motor_stopped = false;
 	di->media_present = false;
 	di->media_validated = false;
 	di->using_dvdr_read = false;
@@ -625,6 +630,7 @@ static int di_register_media_locked(struct hlwd_di *di)
 		return -EIO;
 
 	di->media_present = true;
+	di->last_io = jiffies;
 	di_set_capacity_locked(di, size);
 	return 0;
 }
@@ -1006,6 +1012,48 @@ out:
 	return status;
 }
 
+/*
+ * Nothing else stops the disc so without this it spins for as long as it's
+ * in the drive. A drive reset starts it again, so a stopped disc is brought
+ * back like a newly inserted one.
+ */
+static void di_spin_down_locked(struct hlwd_di *di)
+{
+	u32 status = 0;
+	int ret;
+
+	ret = di_do_cmd(di, DI_CMD_STOP_MOTOR, 0, 0, 0, DI_TIMEOUT_STATUS_US);
+	if (ret) {
+		di_get_status_raw(di, &status);
+		dev_warn(di->dev, "could not stop the disc: %d (status %08x)\n",
+			 ret, status);
+		/* try again after another idle period */
+		di->last_io = jiffies;
+		return;
+	}
+	di->motor_stopped = true;
+	dev_info(di->dev, "disc stopped after %u min unread\n",
+		 DI_SPINDOWN_IDLE_MS / 60000);
+}
+
+static int di_spin_up_locked(struct hlwd_di *di)
+{
+	unsigned long start = jiffies;
+	int ret;
+
+	ret = di_reset_and_wait_locked(di, "spin-up");
+	if (!ret)
+		ret = di_probe_media_locked(di);
+	if (ret) {
+		dev_err(di->dev, "could not start the disc again: %d\n", ret);
+		return ret;
+	}
+	di->motor_stopped = false;
+	dev_info(di->dev, "disc started again in %u ms\n",
+		 jiffies_to_msecs(jiffies - start));
+	return 0;
+}
+
 static blk_status_t hlwd_di_queue_rq(struct blk_mq_hw_ctx *hctx,
 				     const struct blk_mq_queue_data *bd)
 {
@@ -1021,7 +1069,11 @@ static blk_status_t hlwd_di_queue_rq(struct blk_mq_hw_ctx *hctx,
 	}
 
 	mutex_lock(&di->lock);
-	status = di_read_request_locked(di, rq);
+	if (di->motor_stopped && di->media_present && di_spin_up_locked(di))
+		status = BLK_STS_IOERR;
+	else
+		status = di_read_request_locked(di, rq);
+	di->last_io = jiffies;
 	mutex_unlock(&di->lock);
 
 	blk_mq_end_request(rq, status);
@@ -1150,6 +1202,10 @@ static void hlwd_di_media_work(struct work_struct *work)
 			if (!di_reset_and_wait_locked(di, "lid close"))
 				di_probe_media_locked(di);
 		}
+	} else if (di->media_present && !di->motor_stopped &&
+		   time_after(jiffies, di->last_io +
+				       msecs_to_jiffies(DI_SPINDOWN_IDLE_MS))) {
+		di_spin_down_locked(di);
 	}
 
 	mutex_unlock(&di->lock);
