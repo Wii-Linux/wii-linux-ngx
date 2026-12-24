@@ -176,6 +176,16 @@ static int hlwd_nand_command(struct hlwd_nand *h, u8 cmd, u32 addr,
 	return status & NAND_CTRL_ERR ? -EIO : 0;
 }
 
+static void hlwd_nand_data_for_device(struct hlwd_nand *h, enum dma_data_direction dir)
+{
+	dma_sync_single_for_device(h->dev, h->data_dma, PAGE_BYTES, dir);
+}
+
+static void hlwd_nand_data_for_cpu(struct hlwd_nand *h)
+{
+	dma_sync_single_for_cpu(h->dev, h->data_dma, PAGE_BYTES, DMA_FROM_DEVICE);
+}
+
 static void hlwd_nand_spare_for_device(struct hlwd_nand *h, enum dma_data_direction dir)
 {
 	dma_sync_single_for_device(h->dev, h->spare_dma, SPARE_BYTES, dir);
@@ -186,7 +196,7 @@ static void hlwd_nand_spare_for_cpu(struct hlwd_nand *h)
 	dma_sync_single_for_cpu(h->dev, h->spare_dma, SPARE_BYTES, DMA_FROM_DEVICE);
 }
 
-/* Map buf for direct DMA if possible, else fall back to the coherent buffer */
+/* Map buf for direct DMA if possible, else fall back to the bounce buffer */
 static bool hlwd_nand_map(struct hlwd_nand *h, const u8 *buf, size_t len,
 			  enum dma_data_direction dir, dma_addr_t *dma)
 {
@@ -209,9 +219,8 @@ static void hlwd_nand_dma(struct hlwd_nand *h, dma_addr_t data_dma)
 }
 
 /*
- * The coherent buffers are uncached on these platforms, so accessing them is
- * incredibly slow.  Directly DMA into the caller's buffer w/o copying
- * whenever possible.
+ * Directly DMA into the caller's buffer w/o copying whenever possible.  The
+ * bounce buffers are cacheable, as PI can't do sub-32-bit uncached accesses.
  */
 static int hlwd_nand_do_read(struct nand_chip *chip, u8 *buf, bool want_oob,
 			     int page)
@@ -233,6 +242,8 @@ static int hlwd_nand_do_read(struct nand_chip *chip, u8 *buf, bool want_oob,
 		return ret;
 
 	direct = hlwd_nand_map(h, buf, PAGE_BYTES, DMA_FROM_DEVICE, &dma);
+	if (!direct)
+		hlwd_nand_data_for_device(h, DMA_FROM_DEVICE);
 	hlwd_nand_spare_for_device(h, DMA_FROM_DEVICE);
 	hlwd_nand_dma(h, dma);
 	ret = hlwd_nand_command(h, NAND_CMD_READSTART, 0,
@@ -242,6 +253,8 @@ static int hlwd_nand_do_read(struct nand_chip *chip, u8 *buf, bool want_oob,
 
 	if (direct)
 		dma_unmap_single(h->dev, dma, PAGE_BYTES, DMA_FROM_DEVICE);
+	else
+		hlwd_nand_data_for_cpu(h);
 	hlwd_nand_spare_for_cpu(h);
 	if (ret)
 		return ret;
@@ -302,8 +315,10 @@ static int hlwd_program(struct nand_chip *chip, const u8 *buf, int page,
 		return -EINVAL;
 
 	direct = hlwd_nand_map(h, src, len, DMA_TO_DEVICE, &dma);
-	if (!direct)
+	if (!direct) {
 		memcpy(h->data, src, len);
+		hlwd_nand_data_for_device(h, DMA_TO_DEVICE);
+	}
 	if (!oob_only) {
 		memcpy(h->spare, chip->oob_poi, OOB_BYTES);
 		if (!raw)
@@ -422,8 +437,11 @@ static int hlwd_nand_exec_op(struct nand_chip *chip, const struct nand_operation
 	else {
 		hlwd_nand_write(h, NAND_ADDR1, a ? a->ctx.addr.addrs[0] : 0);
 		hlwd_nand_write(h, NAND_ADDR2, 0);
+		hlwd_nand_data_for_device(h, DMA_FROM_DEVICE);
 		hlwd_nand_dma(h, h->data_dma);
 		ret = hlwd_nand_command(h, cmd, a ? 1 : 0, NAND_CTRL_RD, 64);
+		hlwd_ahb_flush_from(HLWD_AHB_NAND);
+		hlwd_nand_data_for_cpu(h);
 		if (!ret && d)
 			memcpy(d->ctx.data.buf.in, h->data, d->ctx.data.len);
 	}
@@ -534,12 +552,35 @@ static int hlwd_nand_init_hw(struct hlwd_nand *h)
 	return 0;
 }
 
-static void hlwd_nand_free_spare(void *arg)
+/* Power-of-two kmalloc() sizes are naturally aligned */
+static void *hlwd_nand_alloc(struct device *dev, size_t size, dma_addr_t *dma)
+{
+	void *buf = kmalloc(size, GFP_KERNEL);
+
+	if (!buf)
+		return NULL;
+
+	*dma = dma_map_single(dev, buf, size, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dev, *dma)) {
+		kfree(buf);
+		return NULL;
+	}
+	return buf;
+}
+
+static void hlwd_nand_free(struct device *dev, void *buf, size_t size,
+			   dma_addr_t dma)
+{
+	dma_unmap_single(dev, dma, size, DMA_BIDIRECTIONAL);
+	kfree(buf);
+}
+
+static void hlwd_nand_free_buffers(void *arg)
 {
 	struct hlwd_nand *h = arg;
 
-	dma_unmap_single(h->dev, h->spare_dma, SPARE_BYTES, DMA_BIDIRECTIONAL);
-	kfree(h->spare);
+	hlwd_nand_free(h->dev, h->data, PAGE_BYTES, h->data_dma);
+	hlwd_nand_free(h->dev, h->spare, SPARE_BYTES, h->spare_dma);
 }
 
 static int hlwd_nand_probe(struct platform_device *pdev)
@@ -567,23 +608,17 @@ static int hlwd_nand_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	h->data = dmam_alloc_coherent(dev, PAGE_BYTES, &h->data_dma, GFP_KERNEL);
+	/* The CPU accesses both of these, so keep them cacheable */
+	h->data = hlwd_nand_alloc(dev, PAGE_BYTES, &h->data_dma);
 	if (!h->data)
 		return -ENOMEM;
 
-	/*
-	 * The CPU reads the spare area on every page, so keep it cacheable.
-	 * Power-of-two kmalloc() sizes are naturally aligned.
-	 */
-	h->spare = kmalloc(SPARE_BYTES, GFP_KERNEL);
-	if (!h->spare)
-		return -ENOMEM;
-	h->spare_dma = dma_map_single(dev, h->spare, SPARE_BYTES, DMA_BIDIRECTIONAL);
-	if (dma_mapping_error(dev, h->spare_dma)) {
-		kfree(h->spare);
+	h->spare = hlwd_nand_alloc(dev, SPARE_BYTES, &h->spare_dma);
+	if (!h->spare) {
+		hlwd_nand_free(dev, h->data, PAGE_BYTES, h->data_dma);
 		return -ENOMEM;
 	}
-	ret = devm_add_action_or_reset(dev, hlwd_nand_free_spare, h);
+	ret = devm_add_action_or_reset(dev, hlwd_nand_free_buffers, h);
 	if (ret)
 		return ret;
 
