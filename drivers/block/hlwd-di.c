@@ -1068,7 +1068,6 @@ static int hlwd_di_eject_locked(struct hlwd_di *di)
 
 	di_clear_media_locked(di);
 	di->media_changed = true;
-	disk_force_media_change(di->disk);
 
 	return 0;
 }
@@ -1084,6 +1083,9 @@ static int hlwd_di_ioctl(struct block_device *bdev, blk_mode_t mode,
 		mutex_lock(&di->lock);
 		ret = hlwd_di_eject_locked(di);
 		mutex_unlock(&di->lock);
+		/* this waits for reads and they need the lock */
+		if (!ret)
+			disk_force_media_change(di->disk);
 		return ret;
 	case CDROMCLOSETRAY:
 		return -ENOSYS;
@@ -1148,10 +1150,12 @@ static void hlwd_di_media_work(struct work_struct *work)
 			if (!di_reset_and_wait_locked(di, "lid close"))
 				di_probe_media_locked(di);
 		}
-		disk_force_media_change(di->disk);
 	}
 
 	mutex_unlock(&di->lock);
+	/* this waits for reads and they need the lock */
+	if (changed)
+		disk_force_media_change(di->disk);
 	schedule_delayed_work(&di->media_work, msecs_to_jiffies(DI_MEDIA_POLL_MS));
 }
 
