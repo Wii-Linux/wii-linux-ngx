@@ -2162,6 +2162,9 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 			ieee80211_reconfig_stations(sdata);
 			fallthrough;
 		case NL80211_IFTYPE_AP: /* AP stations are handled later */
+			/* tx_conf is never set up with fewer queues */
+			if (local->hw.queues < IEEE80211_NUM_ACS)
+				break;
 			for (i = 0; i < IEEE80211_NUM_ACS; i++)
 				drv_conf_tx(local, &sdata->deflink, i,
 					    &sdata->deflink.tx_conf[i]);
