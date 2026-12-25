@@ -168,7 +168,8 @@ struct hlwd_di {
 	u64 media_size;
 	u64 fallback_size;	/* when the drive won't give the disc's size */
 
-	void *dma_buf;
+	void *dma_buf;		/* only while a disc is in use (see di_get_buf_locked()) */
+	size_t dma_buf_size;
 	dma_addr_t dma_addr;
 
 	int irq;
@@ -271,7 +272,7 @@ static int di_do_cmd(struct hlwd_di *di, u32 cmdbuf0, u32 cmdbuf1, u32 cmdbuf2,
 	u32 sr, residual;
 	int ret;
 
-	if (data_len > DI_DMA_BUF_SIZE)
+	if (data_len > di->dma_buf_size)
 		return -EINVAL;
 
 	ret = di_wait_idle(di, timeout_us);
@@ -408,7 +409,7 @@ static int di_read_raw_locked(struct hlwd_di *di, size_t len, u64 off)
 
 	if ((off & (DVD_BLOCK_SIZE - 1)) || (len & (DVD_BLOCK_SIZE - 1)))
 		return -EINVAL;
-	if (len > DI_DMA_BUF_SIZE)
+	if (len > di->dma_buf_size)
 		return -EINVAL;
 
 	if (!di->using_dvdr_read) {
@@ -592,6 +593,45 @@ static int di_read_dvdr_size_locked(struct hlwd_di *di, u64 *size)
 	return 0;
 }
 
+/*
+ * A read may need the buffer again after the disc was stopped, so don't wait
+ * for memory or I/O to get all 32 KiB. A single page still works but needs
+ * more CPU and can be a bit slower, especially on Wii discs.
+ */
+static int di_get_buf_locked(struct hlwd_di *di)
+{
+	size_t size = DI_DMA_BUF_SIZE;
+
+	if (di->dma_buf)
+		return 0;
+
+	di->dma_buf = dma_alloc_noncoherent(di->dev, size, &di->dma_addr,
+					    DMA_FROM_DEVICE, GFP_NOWAIT);
+	if (!di->dma_buf) {
+		size = PAGE_SIZE;
+		di->dma_buf = dma_alloc_noncoherent(di->dev, size,
+						    &di->dma_addr,
+						    DMA_FROM_DEVICE, GFP_NOIO);
+		if (!di->dma_buf)
+			return -ENOMEM;
+		dev_info(di->dev, "using a %zu byte DMA buffer\n", size);
+	}
+	di->dma_buf_size = size;
+	return 0;
+}
+
+static void di_put_buf_locked(struct hlwd_di *di)
+{
+	/* a command that timed out may still write to the buffer so keep it */
+	if (!di->dma_buf || (di_read(di, DI_CR) & DI_CR_TSTART))
+		return;
+
+	dma_free_noncoherent(di->dev, di->dma_buf_size, di->dma_buf,
+			     di->dma_addr, DMA_FROM_DEVICE);
+	di->dma_buf = NULL;
+	di->dma_buf_size = 0;
+}
+
 static void di_set_capacity_locked(struct hlwd_di *di, u64 bytes)
 {
 	sector_t sectors = bytes >> SECTOR_SHIFT;
@@ -610,6 +650,7 @@ static void di_clear_media_locked(struct hlwd_di *di)
 	di->media_validated = false;
 	di->using_dvdr_read = false;
 	di_set_capacity_locked(di, 0);
+	di_put_buf_locked(di);
 }
 
 static int di_register_media_locked(struct hlwd_di *di)
@@ -637,11 +678,16 @@ static int di_register_media_locked(struct hlwd_di *di)
 
 static int di_probe_media_locked(struct hlwd_di *di)
 {
-	struct di_disc_id *disc_id = di->dma_buf;
+	struct di_disc_id *disc_id;
 	enum di_media_state media;
 	unsigned long settle_until;
 	u32 status = 0;
 	int ret;
+
+	ret = di_get_buf_locked(di);
+	if (ret)
+		goto err_clear;
+	disc_id = di->dma_buf;
 
 	settle_until = jiffies + msecs_to_jiffies(DI_MEDIA_SETTLE_MS);
 
@@ -868,7 +914,7 @@ static int di_reset_and_wait_locked(struct hlwd_di *di, const char *ctx)
 
 static int di_init_drive_locked(struct hlwd_di *di)
 {
-	struct di_inquiry_response *resp = di->dma_buf;
+	struct di_inquiry_response *resp;
 	bool skipped_reset;
 	u32 raw_status;
 	int ret;
@@ -898,6 +944,7 @@ static int di_init_drive_locked(struct hlwd_di *di)
 	if (ret)
 		return ret;
 
+	resp = di->dma_buf;
 	memset(resp, 0, sizeof(*resp));
 	ret = di_do_cmd(di, DI_CMD_INQUIRY, 0, sizeof(*resp), sizeof(*resp),
 			DI_TIMEOUT_STATUS_US);
@@ -951,7 +998,7 @@ static blk_status_t di_read_request_locked(struct hlwd_di *di,
 	u64 read_pos = pos;
 	blk_status_t status = BLK_STS_OK;
 
-	if (!di->media_present) {
+	if (!di->media_present || !di->dma_buf) {
 		status = BLK_STS_IOERR;
 		goto out;
 	}
@@ -971,7 +1018,8 @@ static blk_status_t di_read_request_locked(struct hlwd_di *di,
 			unsigned int copy_len;
 
 			if (bounce_off == bounce_len) {
-				unsigned int chunk = min(bytes_left, DI_DMA_BUF_SIZE);
+				unsigned int chunk = min_t(unsigned int, bytes_left,
+							   di->dma_buf_size);
 				int ret;
 
 				chunk = round_down(chunk, DVD_BLOCK_SIZE);
@@ -1032,6 +1080,7 @@ static void di_spin_down_locked(struct hlwd_di *di)
 		return;
 	}
 	di->motor_stopped = true;
+	di_put_buf_locked(di);
 	dev_info(di->dev, "disc stopped after %u min unread\n",
 		 DI_SPINDOWN_IDLE_MS / 60000);
 }
@@ -1040,6 +1089,11 @@ static int di_spin_up_locked(struct hlwd_di *di)
 {
 	unsigned long start = jiffies;
 	int ret;
+
+	/* without a buffer fail this read but keep the disc */
+	ret = di_get_buf_locked(di);
+	if (ret)
+		return ret;
 
 	ret = di_reset_and_wait_locked(di, "spin-up");
 	if (!ret)
@@ -1219,8 +1273,7 @@ static void hlwd_di_free_dma_buf(void *data)
 {
 	struct hlwd_di *di = data;
 
-	dma_free_noncoherent(di->dev, DI_DMA_BUF_SIZE, di->dma_buf,
-			     di->dma_addr, DMA_FROM_DEVICE);
+	di_put_buf_locked(di);
 }
 
 static void __iomem *hlwd_di_iomap_compatible(const char *compatible)
@@ -1311,12 +1364,6 @@ static int hlwd_di_probe(struct platform_device *pdev)
 		goto err_iounmap_ctrl;
 	}
 
-	di->dma_buf = dma_alloc_noncoherent(dev, DI_DMA_BUF_SIZE, &di->dma_addr,
-					    DMA_FROM_DEVICE, GFP_KERNEL);
-	if (!di->dma_buf) {
-		ret = -ENOMEM;
-		goto err_iounmap_ctrl;
-	}
 	ret = devm_add_action_or_reset(dev, hlwd_di_free_dma_buf, di);
 	if (ret)
 		goto err_iounmap_ctrl;
@@ -1356,7 +1403,12 @@ static int hlwd_di_probe(struct platform_device *pdev)
 	set_capacity(di->disk, 0);
 
 	mutex_lock(&di->lock);
-	ret = di_init_drive_locked(di);
+	/* the presence check and inquiry need the buffer too */
+	ret = di_get_buf_locked(di);
+	if (!ret)
+		ret = di_init_drive_locked(di);
+	if (!di->media_present)
+		di_put_buf_locked(di);
 	mutex_unlock(&di->lock);
 	if (ret)
 		goto err_put_disk;
