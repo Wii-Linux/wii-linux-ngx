@@ -134,6 +134,7 @@ static void platform_fixups(void)
 {
 	void *mem;
 	u32 reg[6];
+	u32 *mem2;
 	u32 mem2_boundary;
 	int len;
 	int error;
@@ -142,12 +143,13 @@ static void platform_fixups(void)
 	if (!mem)
 		fatal("Can't find memory node\n");
 
-	/* three ranges of (address, size) words */
+	/* MEM2 is the last range of (address, size) words */
 	len = getprop(mem, "reg", reg, sizeof(reg));
-	if (len != sizeof(reg)) {
+	if (len != 4 * sizeof(u32) && len != 6 * sizeof(u32)) {
 		/* nothing to do */
 		goto out;
 	}
+	mem2 = &reg[len / sizeof(u32) - 2];
 
 	/* retrieve MEM2 boundary from 'mini' */
 	error = mipc_get_mem2_boundary(&mem2_boundary);
@@ -166,10 +168,10 @@ static void platform_fixups(void)
 	    fdt_range_is_reserved(mem2_boundary, MEM2_TOP - mem2_boundary))
 		goto out;
 
-	if (mem2_boundary > reg[4] && mem2_boundary < reg[4] + reg[5]) {
-		reg[5] = mem2_boundary - reg[4];
-		printf("top of MEM2 @ %08X\n", reg[4] + reg[5]);
-		setprop(mem, "reg", reg, sizeof(reg));
+	if (mem2_boundary > mem2[0] && mem2_boundary < mem2[0] + mem2[1]) {
+		mem2[1] = mem2_boundary - mem2[0];
+		printf("top of MEM2 @ %08X\n", mem2[0] + mem2[1]);
+		setprop(mem, "reg", reg, len);
 	}
 
 out:
