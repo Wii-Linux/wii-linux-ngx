@@ -375,6 +375,9 @@ void __init MMU_init_hw(void)
 	 * Linux ain't AIX.
 	 */
 	n_hpteg = total_memory / (PAGE_SIZE * 8);
+	/* Don't count the hole between MEM1 and MEM2 as RAM */
+	if (IS_ENABLED(CONFIG_WII))
+		n_hpteg = memblock_phys_mem_size() / (PAGE_SIZE * 8);
 	if (n_hpteg < MIN_N_HPTEG)
 		n_hpteg = MIN_N_HPTEG;
 	lg_n_hpteg = __ilog2(n_hpteg);
