@@ -229,6 +229,28 @@ void __init arch_zone_limits_init(unsigned long *max_zone_pfns)
 #endif
 }
 
+#if defined(CONFIG_FLATMEM) && defined(CONFIG_HAVE_ARCH_PFN_VALID)
+/*
+ * Report pages in holes between RAM banks as invalid so that
+ * free_unused_memmap() frees their part of the memory map.
+ */
+int pfn_valid(unsigned long pfn)
+{
+	phys_addr_t addr = PFN_PHYS(pfn);
+	unsigned long pageblock_size = PAGE_SIZE * pageblock_nr_pages;
+
+	if (PHYS_PFN(addr) != pfn)
+		return 0;
+	if (pfn < ARCH_PFN_OFFSET || (pfn - ARCH_PFN_OFFSET) >= max_mapnr)
+		return 0;
+
+	return memblock_overlaps_region(&memblock.memory,
+					ALIGN_DOWN(addr, pageblock_size),
+					pageblock_size);
+}
+EXPORT_SYMBOL(pfn_valid);
+#endif
+
 /*
  * paging_init() sets up the page tables - in fact we've already done this.
  */
