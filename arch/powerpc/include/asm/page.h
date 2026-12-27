@@ -290,6 +290,11 @@ static inline unsigned long kaslr_offset(void)
 	return kernstart_virt_addr - KERNELBASE;
 }
 
+#if defined(CONFIG_FLATMEM) && defined(CONFIG_HAVE_ARCH_PFN_VALID)
+int pfn_valid(unsigned long pfn);
+#define pfn_valid pfn_valid
+#endif
+
 #include <asm-generic/memory_model.h>
 #endif /* __ASSEMBLER__ */
 
