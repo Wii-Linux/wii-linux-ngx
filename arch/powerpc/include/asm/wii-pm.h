@@ -11,10 +11,14 @@
 #include <linux/types.h>
 
 /* the clocks that the system clock can be switched between, in Hz */
+#define WII_PM_CLK_MAX 4
+
 struct wii_pm_clk_caps {
-	u32 stock_hz;
-	u32 low_fxdiv;	/* IPC_MINI_PM_DIV_*, what wii_pm_clk_switch() takes */
-	u32 low_hz;
+	unsigned int num;
+	struct {
+		u32 fxdiv;	/* IPC_MINI_PM_DIV_*, what wii_pm_clk_switch() takes */
+		u32 hz;
+	} clk[WII_PM_CLK_MAX];	/* the stock clock comes first */
 };
 
 #ifdef CONFIG_WII_PM
@@ -25,8 +29,8 @@ bool wii_pm_clk_caps(struct wii_pm_clk_caps *caps);
 u32 wii_pm_clk_hz(void);
 
 /*
- * Switch the system clock live, to the stock clock if fxdiv is 0, or else the
- * low one from wii_pm_clk_caps().  Broadway is stopped for a good part of a
+ * Switch the system clock live, to the stock clock if fxdiv is 0, or else one
+ * of the others from wii_pm_clk_caps().  Broadway is stopped for a good part of a
  * second, and nothing may write to MEM1 meanwhile, so this is only for the
  * cpufreq driver, which tells everything that cares first.  Can sleep.
  */

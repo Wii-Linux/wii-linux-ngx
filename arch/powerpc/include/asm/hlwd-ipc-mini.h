@@ -61,10 +61,14 @@
  *   clock in Hz.
  */
 #define IPC_MINI_PM_SWITCHED        BIT(31)
+/* IPC_MINI_CODE_PM_IS_MEM1MAP_LOADED reply's args[4] (firmware 1.7): trained clocks */
+#define IPC_MINI_PM_LIVE_CLOCK_BIT(div) BIT((div) / 2)
 #define IPC_MINI_PM_DIV_STOCK       0
+#define IPC_MINI_PM_DIV_194MHZ      0x0a /* clock switching only, firmware 1.7 */
 #define IPC_MINI_PM_DIV_162MHZ      0x0c
+#define IPC_MINI_PM_DIV_138MHZ      0x0e /* clock switching only, firmware 1.7 */
 #define IPC_MINI_PM_DIV_121MHZ      0x10
-#define IPC_MINI_PM_DIV_101MHZ      0x14
+#define IPC_MINI_PM_DIV_97MHZ       0x14
 #define IPC_MINI_PM_DIV_81MHZ       0x18
 #define IPC_MINI_PM_DIV_54MHZ       0x24
 

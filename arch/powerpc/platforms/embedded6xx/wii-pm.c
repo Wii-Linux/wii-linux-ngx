@@ -66,11 +66,16 @@ MODULE_PARM_DESC(verify_mem1, "Have MINI verify MEM1 around a clock switch (defa
  * yet-unsupported minor revision, but not on a yet-unsupported major revision.
  */
 #define PM_MAX_SUPPORTED_VER_MAJOR 1
-#define PM_MAX_SUPPORTED_VER_MINOR 6
+#define PM_MAX_SUPPORTED_VER_MINOR 7
 /* first minor version that knows IPC_MINI_PM_WAKE_USB */
 #define PM_USB_WAKE_VER_MINOR 5
 /* first minor version that knows IPC_MINI_CODE_PM_CLK_SWITCH */
 #define PM_CLK_SWITCH_VER_MINOR 6
+/*
+ * first minor version that can switch to more than 162 MHz, and which wants each
+ * clock trained, and says which ones are
+ */
+#define PM_CLK_TRAINED_VER_MINOR 7
 
 #define PM_STOCK_SYSCLK_HZ	243000000
 /* the timebase runs at a quarter of the system clock */
@@ -98,6 +103,14 @@ static bool clk_switch_supported;
 static u16 cur_ver_major, cur_ver_minor;
 /* the clock now, 0 for stock */
 static u32 cur_fxdiv;
+/* what MINI knows of, older ones only the first two */
+static const u32 all_fxdivs[WII_PM_CLK_MAX] = {
+	IPC_MINI_PM_DIV_STOCK, IPC_MINI_PM_DIV_162MHZ,
+	IPC_MINI_PM_DIV_194MHZ, IPC_MINI_PM_DIV_138MHZ,
+};
+/* what can be switched between here, the stock clock first */
+static u32 clk_fxdivs[WII_PM_CLK_MAX];
+static unsigned int num_clks;
 static atomic_t clk_inhibit = ATOMIC_INIT(0);
 
 struct wii_pm_req {
@@ -115,9 +128,11 @@ static u32 wii_pm_fxdiv_hz(u32 fxdiv)
 {
 	switch (fxdiv) {
 	case IPC_MINI_PM_DIV_STOCK: return PM_STOCK_SYSCLK_HZ;
+	case IPC_MINI_PM_DIV_194MHZ: return 194400000;
 	case IPC_MINI_PM_DIV_162MHZ: return 162000000;
+	case IPC_MINI_PM_DIV_138MHZ: return 138857142;
 	case IPC_MINI_PM_DIV_121MHZ: return 121500000;
-	case IPC_MINI_PM_DIV_101MHZ: return 101250000;
+	case IPC_MINI_PM_DIV_97MHZ: return 97200000;
 	case IPC_MINI_PM_DIV_81MHZ: return 81000000;
 	case IPC_MINI_PM_DIV_54MHZ: return 54000000;
 	default: return 0;
@@ -127,6 +142,8 @@ static u32 wii_pm_fxdiv_hz(u32 fxdiv)
 static int wii_pm_query(void)
 {
 	struct ipc_request_mini req;
+	u32 trained = ~0;
+	unsigned int i, num;
 	int ret;
 
 	if (ipc_get_flavor() != IPC_FLAVOR_MINI)
@@ -164,15 +181,22 @@ static int wii_pm_query(void)
 		pr_warn("no MEM1 map has been loaded, downclocking while suspended is not available\n");
 	} else
 		downclock_supported = true;
+	/* which clocks MEM1 has been trained for, MINI refuses the others */
+	if (cur_ver_minor >= PM_CLK_TRAINED_VER_MINOR)
+		trained = ret ? 0 : req.args[4];
 
 	usb_wake_supported = cur_ver_minor >= PM_USB_WAKE_VER_MINOR;
 	if (!usb_wake_supported)
 		pr_warn("this MINI version has no USB wakeup support\n");
 
-	/* MEM1 is fine at the one other clock, so no MEM1 map is needed */
-	clk_switch_supported = cur_ver_minor >= PM_CLK_SWITCH_VER_MINOR;
+	num = cur_ver_minor >= PM_CLK_TRAINED_VER_MINOR ? ARRAY_SIZE(all_fxdivs) : 2;
+	for (i = 0; i < num; i++) {
+		if (!all_fxdivs[i] || trained & IPC_MINI_PM_LIVE_CLOCK_BIT(all_fxdivs[i]))
+			clk_fxdivs[num_clks++] = all_fxdivs[i];
+	}
+	clk_switch_supported = cur_ver_minor >= PM_CLK_SWITCH_VER_MINOR && num_clks > 1;
 	if (!clk_switch_supported)
-		pr_warn("changing the system clock is not available\n");
+		pr_warn("changing the system clock is not available, or has not been trained for\n");
 
 	return 0;
 }
@@ -332,12 +356,16 @@ static const struct platform_suspend_ops wii_pm_suspend_ops = {
 
 bool wii_pm_clk_caps(struct wii_pm_clk_caps *caps)
 {
+	unsigned int i;
+
 	if (!clk_switch_supported)
 		return false;
 
-	caps->stock_hz = PM_STOCK_SYSCLK_HZ;
-	caps->low_fxdiv = IPC_MINI_PM_DIV_162MHZ;
-	caps->low_hz = wii_pm_fxdiv_hz(IPC_MINI_PM_DIV_162MHZ);
+	caps->num = num_clks;
+	for (i = 0; i < num_clks; i++) {
+		caps->clk[i].fxdiv = clk_fxdivs[i];
+		caps->clk[i].hz = wii_pm_fxdiv_hz(clk_fxdivs[i]);
+	}
 	return true;
 }
 EXPORT_SYMBOL_GPL(wii_pm_clk_caps);
@@ -377,12 +405,15 @@ int wii_pm_clk_switch(u32 fxdiv)
 	u64 lost_ns = 0;
 	unsigned long flags;
 	bool resumed, switched = false;
+	unsigned int i;
 	u32 hz;
 	int ret;
 
 	if (!clk_switch_supported)
 		return -ENODEV;
-	if (fxdiv && fxdiv != IPC_MINI_PM_DIV_162MHZ)
+	for (i = 0; i < num_clks && clk_fxdivs[i] != fxdiv; i++)
+		;
+	if (i == num_clks)
 		return -EINVAL;
 	if (fxdiv == cur_fxdiv)
 		return 0;
@@ -451,6 +482,8 @@ EXPORT_SYMBOL_GPL(wii_pm_clk_switch);
 
 static int __init wii_pm_init(void)
 {
+	unsigned int i;
+
 	if (!machine_is(wii))
 		return 0;
 
@@ -465,10 +498,11 @@ static int __init wii_pm_init(void)
 
 	if (clk_switch_supported && IS_ENABLED(CONFIG_WII_CPUFREQ)) {
 		/* so that switching only has to change which one is preferred */
-		if (ppc_tb_rate_add(PM_SYSCLK_TO_TB(wii_pm_fxdiv_hz(0))) ||
-		    ppc_tb_rate_add(PM_SYSCLK_TO_TB(wii_pm_fxdiv_hz(IPC_MINI_PM_DIV_162MHZ)))) {
-			pr_err("can't set up timekeeping for clock switching\n");
-			return 0;
+		for (i = 0; i < num_clks; i++) {
+			if (ppc_tb_rate_add(PM_SYSCLK_TO_TB(wii_pm_fxdiv_hz(clk_fxdivs[i])))) {
+				pr_err("can't set up timekeeping for clock switching\n");
+				return 0;
+			}
 		}
 		wii_rtcphase_start();
 		platform_device_register_simple("wii-cpufreq", -1, NULL, 0);

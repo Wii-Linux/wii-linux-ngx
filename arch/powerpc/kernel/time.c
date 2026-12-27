@@ -1048,7 +1048,7 @@ struct tb_clocksource {
 	bool seen;		/* timekeeping has read it */
 };
 
-static struct tb_clocksource tb_pool[2];
+static struct tb_clocksource tb_pool[4];
 
 static struct {
 	struct clocksource *cur;	/* in use */

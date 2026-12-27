@@ -6,9 +6,9 @@
  *
  * The Broadway core runs at three times the system clock, so changing the
  * system clock (live, through MINI) is the only way to change the CPU
- * frequency.  The other point, besides the stock clock, is 162 MHz, which
- * MEM1 handles without any repair.  Switching stops the CPU for a few
- * dozen milliseconds, so governors shouldn't do it more often than needed.
+ * frequency.  Besides the stock clock, there are 162 MHz, and with newer MINI
+ * 194.4 and 138.9 MHz.  Switching stops the CPU for a few dozen milliseconds,
+ * so governors shouldn't do it more often than needed.
  */
 
 #define pr_fmt(fmt)	"wii-cpufreq: " fmt
@@ -25,15 +25,8 @@
 /* the core runs at this multiple of the system clock */
 #define WII_CPU_MULT	3
 
-enum { IDX_STOCK, IDX_LOW, IDX_END };
-
-static struct wii_pm_clk_caps caps;
-
-static struct cpufreq_frequency_table wii_freqs[] = {
-	[IDX_STOCK]	= { .driver_data = IDX_STOCK },
-	[IDX_LOW]	= { .driver_data = IDX_LOW },
-	[IDX_END]	= { .frequency = CPUFREQ_TABLE_END },
-};
+/* filled in at probe, the stock clock first, driver_data being the FX divider */
+static struct cpufreq_frequency_table wii_freqs[WII_PM_CLK_MAX + 1];
 
 static unsigned int wii_hz_to_khz(u32 sysclk_hz)
 {
@@ -60,7 +53,7 @@ static DECLARE_WORK(switch_work, wii_cpufreq_switch);
  */
 static int wii_cpufreq_target(struct cpufreq_policy *policy, unsigned int index)
 {
-	switch_fxdiv = index == IDX_LOW ? caps.low_fxdiv : 0;
+	switch_fxdiv = wii_freqs[index].driver_data;
 	schedule_work(&switch_work);
 	flush_work(&switch_work);
 	return switch_ret;
@@ -84,7 +77,7 @@ static int wii_cpufreq_suspend(struct cpufreq_policy *policy)
 	struct cpufreq_freqs freqs = {
 		.policy = policy,
 		.old = policy->cur,
-		.new = wii_freqs[IDX_STOCK].frequency,
+		.new = wii_freqs[0].frequency,
 	};
 	int ret;
 
@@ -109,14 +102,20 @@ static struct cpufreq_driver wii_cpufreq_driver = {
 
 static int wii_cpufreq_probe(struct platform_device *pdev)
 {
+	struct wii_pm_clk_caps caps;
+	unsigned int i;
+
 	if (!wii_pm_clk_caps(&caps))
 		return -ENODEV;
 
-	wii_freqs[IDX_STOCK].frequency = wii_hz_to_khz(caps.stock_hz);
-	wii_freqs[IDX_LOW].frequency = wii_hz_to_khz(caps.low_hz);
+	for (i = 0; i < caps.num; i++) {
+		wii_freqs[i].driver_data = caps.clk[i].fxdiv;
+		wii_freqs[i].frequency = wii_hz_to_khz(caps.clk[i].hz);
+	}
+	wii_freqs[i].frequency = CPUFREQ_TABLE_END;
 
 	/* utilization is measured in time, so the scheduler has to scale it */
-	ppc_freq_ref = wii_freqs[IDX_STOCK].frequency;
+	ppc_freq_ref = wii_freqs[0].frequency;
 
 	return cpufreq_register_driver(&wii_cpufreq_driver);
 }
