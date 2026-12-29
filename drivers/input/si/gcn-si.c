@@ -611,49 +611,20 @@ static int si_setup_pad(struct input_dev *idev)
 	set_bit(BTN_3, idev->keybit);
 
 	/* a stick */
-	set_bit(ABS_X, idev->absbit);
-
-	input_alloc_absinfo(idev);
-	idev->absinfo[ABS_X].minimum = 0;
-	idev->absinfo[ABS_X].maximum = 255;
-	idev->absinfo[ABS_X].fuzz = 8;
-	idev->absinfo[ABS_X].flat = 8;
-
-	set_bit(ABS_Y, idev->absbit);
-	idev->absinfo[ABS_Y].minimum = 0;
-	idev->absinfo[ABS_Y].maximum = 255;
-	idev->absinfo[ABS_Y].fuzz = 8;
-	idev->absinfo[ABS_Y].flat = 8;
+	input_set_abs_params(idev, ABS_X, 0, 255, 8, 8);
+	input_set_abs_params(idev, ABS_Y, 0, 255, 8, 8);
 
 	/* b pad */
 	input_set_abs_params(idev, ABS_HAT0X, -1, 1, 0, 0);
 	input_set_abs_params(idev, ABS_HAT0Y, -1, 1, 0, 0);
 
 	/* c stick */
-	set_bit(ABS_RX, idev->absbit);
-	idev->absinfo[ABS_RX].minimum = 0;
-	idev->absinfo[ABS_RX].maximum = 255;
-	idev->absinfo[ABS_RX].fuzz = 8;
-	idev->absinfo[ABS_RX].flat = 8;
-
-	set_bit(ABS_RY, idev->absbit);
-	idev->absinfo[ABS_RY].minimum = 0;
-	idev->absinfo[ABS_RY].maximum = 255;
-	idev->absinfo[ABS_RY].fuzz = 8;
-	idev->absinfo[ABS_RY].flat = 8;
+	input_set_abs_params(idev, ABS_RX, 0, 255, 8, 8);
+	input_set_abs_params(idev, ABS_RY, 0, 255, 8, 8);
 
 	/* triggers */
-	set_bit(ABS_GAS, idev->absbit);
-	idev->absinfo[ABS_GAS].minimum = -255;
-	idev->absinfo[ABS_GAS].maximum = 255;
-	idev->absinfo[ABS_GAS].fuzz = 16;
-	idev->absinfo[ABS_GAS].flat = 16;
-
-	set_bit(ABS_BRAKE, idev->absbit);
-	idev->absinfo[ABS_BRAKE].minimum = -255;
-	idev->absinfo[ABS_BRAKE].maximum = 255;
-	idev->absinfo[ABS_BRAKE].fuzz = 16;
-	idev->absinfo[ABS_BRAKE].flat = 16;
+	input_set_abs_params(idev, ABS_GAS, -255, 255, 16, 16);
+	input_set_abs_params(idev, ABS_BRAKE, -255, 255, 16, 16);
 
 	/* rumbling */
 	input_set_capability(idev, EV_FF, FF_RUMBLE);
