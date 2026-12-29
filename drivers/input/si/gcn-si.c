@@ -47,6 +47,7 @@ static const char si_driver_version[] = "1.1t";
 #define SI_MAX_PORTS		4		/* the four controller ports */
 #define SI_REFRESH_TIME		(HZ/100)	/* input polling interval */
 #define SI_HOTPLUG_TIME		HZ		/* device detection interval */
+#define SI_RESUME_TIME		(HZ/10)		/* wait after a suspend */
 #define SI_POLL_WAIT_MS		50		/* enough for 2 polls */
 #define SI_TRANSFER_TIMEOUT	(HZ/10)		/* timeout for transfers */
 #define SI_PROBE_TRIES		1
@@ -1025,6 +1026,7 @@ static int si_suspend(struct device *dev)
 	cancel_delayed_work_sync(&drvdata->hotplug_work);
 	for (i = 0; i < SI_MAX_PORTS; ++i) {
 		port = &drvdata->ports[i];
+		timer_delete_sync(&port->timer);
 		if (port->registered)
 			si_set_poll_cmd(port, false);
 	}
@@ -1051,6 +1053,16 @@ static int si_resume(struct device *dev)
 	}
 	drvdata->flags &= ~SI_QUIESCE;
 	si_scan_ports(drvdata);
+
+	/*
+	 * Restart the timers of the open ports. The input registers are empty
+	 * until the first poll so wait for that.
+	 */
+	for (i = 0; i < SI_MAX_PORTS; ++i) {
+		port = &drvdata->ports[i];
+		if (port->registered && port->opened)
+			mod_timer(&port->timer, jiffies + SI_RESUME_TIME);
+	}
 	schedule_delayed_work(&drvdata->hotplug_work, SI_HOTPLUG_TIME);
 
 	return 0;
