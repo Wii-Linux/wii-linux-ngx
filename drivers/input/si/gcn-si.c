@@ -10,6 +10,7 @@
 /* #define SI_DEBUG */
 
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
@@ -46,6 +47,7 @@ static const char si_driver_version[] = "1.1t";
 #define SI_MAX_PORTS		4		/* the four controller ports */
 #define SI_REFRESH_TIME		(HZ/100)	/* input polling interval */
 #define SI_HOTPLUG_TIME		HZ		/* device detection interval */
+#define SI_POLL_WAIT_MS		50		/* enough for 2 polls */
 #define SI_TRANSFER_TIMEOUT	(HZ/10)		/* timeout for transfers */
 #define SI_PROBE_TRIES		1
 
@@ -248,12 +250,18 @@ static void si_reset_all(void __iomem *io_base)
 	out_be32(io_base + SIEXILK, 0);
 }
 
-static void si_set_rumbling(void __iomem *io_base, unsigned int index,
-			    int rumble)
+/* Set the command that the hardware sends to a port on every poll. */
+static void si_set_poll_cmd(struct si_port *port, bool rumble)
 {
-	/* same command and analog mode as the poll set up in si_setup_polling() */
-	out_be32(io_base + SICOUTBUF(index),
-		 SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN, 0x03, rumble ? 1 : 0));
+	void __iomem *io_base = port->drvdata->io_base;
+	u32 cmd;
+
+	if (port->type == CTL_KEYBOARD)
+		cmd = SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN_KB, 0, 0);
+	else
+		cmd = SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN, 0x03, rumble);
+
+	out_be32(io_base + SICOUTBUF(port->index), cmd);
 	out_be32(io_base + SISR, SI_SR_WR);
 }
 
@@ -397,6 +405,11 @@ static int si_transfer(struct si_drvdata *drvdata, unsigned int index,
 	return 0;
 }
 
+static bool si_type_supported(enum si_control_type type)
+{
+	return type == CTL_PAD || type == CTL_KEYBOARD;
+}
+
 static void si_setup_polling(struct si_drvdata *drvdata)
 {
 	void __iomem *io_base = drvdata->io_base;
@@ -406,19 +419,8 @@ static void si_setup_polling(struct si_drvdata *drvdata)
 	out_be32(io_base + SIPOLL, 0);
 
 	for (i = 0; i < SI_MAX_PORTS; ++i) {
-		switch (drvdata->ports[i].type) {
-		case CTL_PAD:
-			out_be32(io_base + SICOUTBUF(i),
-				 SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN, 0x03, 0));
-			break;
-		case CTL_KEYBOARD:
-			out_be32(io_base + SICOUTBUF(i),
-				 SI_MKOUTBUF(JOYBUS_CMD_DIRECT_GCN_KB, 0, 0));
-			break;
-		default:
-			continue;
-		}
-		poll_bits |= 1 << (SI_POLL_EN_SHIFT + (3 - i));
+		if (si_type_supported(drvdata->ports[i].type))
+			poll_bits |= 1 << (SI_POLL_EN_SHIFT + (3 - i));
 	}
 
 	out_be32(io_base + SIPOLL, SI_MKPOLL(0, poll_bits >> SI_POLL_EN_SHIFT,
@@ -578,10 +580,14 @@ static int si_play_effect(struct input_dev *idev, void *data,
 			  struct ff_effect *effect)
 {
 	struct si_port *port = input_get_drvdata(idev);
+	bool on = effect->u.rumble.strong_magnitude ||
+		  effect->u.rumble.weak_magnitude;
 
-	si_set_rumbling(port->drvdata->io_base, port->index,
-			effect->u.rumble.strong_magnitude ||
-			effect->u.rumble.weak_magnitude);
+	/* A pulsing rumble must not start again during a suspend. */
+	if (on && (port->drvdata->flags & SI_QUIESCE))
+		return 0;
+
+	si_set_poll_cmd(port, on);
 	return 0;
 }
 
@@ -688,11 +694,6 @@ static const char *si_type_name(enum si_control_type type)
 	}
 }
 
-static bool si_type_supported(enum si_control_type type)
-{
-	return type == CTL_PAD || type == CTL_KEYBOARD;
-}
-
 static enum si_control_type si_decode_device_id(u32 id)
 {
 	switch (id) {
@@ -779,6 +780,7 @@ static int si_register_port(struct si_port *port)
 
 	input_set_drvdata(idev, port);
 	port->idev = idev;
+	si_set_poll_cmd(port, false);
 	retval = input_register_device(idev);
 	if (retval) {
 		dev_err(port->drvdata->dev,
@@ -1012,6 +1014,8 @@ static void si_of_shutdown(struct platform_device *odev)
 static int si_suspend(struct device *dev)
 {
 	struct si_drvdata *drvdata = dev_get_drvdata(dev);
+	struct si_port *port;
+	int i;
 
 	/*
 	 * Make sure no transfer is in flightwhile the hardware is powered off
@@ -1019,6 +1023,14 @@ static int si_suspend(struct device *dev)
 	 */
 	drvdata->flags |= SI_QUIESCE;
 	cancel_delayed_work_sync(&drvdata->hotplug_work);
+	for (i = 0; i < SI_MAX_PORTS; ++i) {
+		port = &drvdata->ports[i];
+		if (port->registered)
+			si_set_poll_cmd(port, false);
+	}
+
+	/* The rumble only stops with the next poll so wait for that. */
+	msleep(SI_POLL_WAIT_MS);
 	out_be32(drvdata->io_base + SIPOLL, 0);
 
 	return 0;
@@ -1027,9 +1039,16 @@ static int si_suspend(struct device *dev)
 static int si_resume(struct device *dev)
 {
 	struct si_drvdata *drvdata = dev_get_drvdata(dev);
+	struct si_port *port;
+	int i;
 
 	/* SI came back from reset, so redo what probe did, then resume polling */
 	si_reset_all(drvdata->io_base);
+	for (i = 0; i < SI_MAX_PORTS; ++i) {
+		port = &drvdata->ports[i];
+		if (port->registered)
+			si_set_poll_cmd(port, false);
+	}
 	drvdata->flags &= ~SI_QUIESCE;
 	si_scan_ports(drvdata);
 	schedule_delayed_work(&drvdata->hotplug_work, SI_HOTPLUG_TIME);
