@@ -282,6 +282,9 @@ static int __ipc_vpost_mini(u32 code, u32 tag, int num_args, va_list args, bool 
 	state->in_queue[state->in_tail].tag = tag;
 	while (num_args--)
 		state->in_queue[state->in_tail].args[arg++] = va_arg(args, u32);
+	/* MINI may read more arguments than we send. Clear the old ones. */
+	while (arg < ARRAY_SIZE(state->in_queue[0].args))
+		state->in_queue[state->in_tail].args[arg++] = 0;
 
 	state->in_tail = (state->in_tail + 1) & (state->in_size - 1);
 
