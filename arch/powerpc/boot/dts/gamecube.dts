@@ -21,20 +21,9 @@
 
 	memory {
 		device_type = "memory";
-		reg = <0x00000000 0x01800000	/* MEM1 24 MiB 1T-SRAM */
-		       0x08000000 0x00300000>;	/* GX EFB 3 MiB EDRAM */
+		reg = <0x00000000 0x01800000>;	/* MEM1 24 MiB 1T-SRAM */
 	};
 
-	reserved-memory {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
-		EFB: efb@8000000 {
-			reg = <0x08000000 0x00300000>;
-			no-map;
-		};
-	};
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -78,7 +67,7 @@
 			compatible = "nintendo,flipper-vi";
 			reg = <0x0c002000 0x100>;
 			interrupts = <8>;
-			efb-start = <0x08000000>;
+			efb-start = <0x08000000>;	/* GX EFB 3 MiB EDRAM */
 			efb-size = <0x00300000>;
 		};
 
