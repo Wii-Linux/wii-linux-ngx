@@ -782,8 +782,11 @@ static int si_register_port(struct si_port *port)
 	input_set_drvdata(idev, port);
 	port->idev = idev;
 	si_set_poll_cmd(port, false);
+	/* The console opens a keyboard during input_register_device(). */
+	port->registered = true;
 	retval = input_register_device(idev);
 	if (retval) {
+		port->registered = false;
 		dev_err(port->drvdata->dev,
 			"input device registration failed (%d) for port %u\n",
 			retval, port->index + 1);
@@ -792,7 +795,6 @@ static int si_register_port(struct si_port *port)
 		return retval;
 	}
 
-	port->registered = true;
 	return 0;
 }
 
