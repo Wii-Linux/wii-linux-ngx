@@ -10,6 +10,7 @@
 /* #define SI_DEBUG */
 
 #include <linux/completion.h>
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/input.h>
@@ -194,6 +195,7 @@ struct si_drvdata {
 
 	struct si_port ports[SI_MAX_PORTS];
 	struct delayed_work hotplug_work;
+	struct notifier_block cpufreq_nb;
 
 	void __iomem *io_base;
 	int irq;
@@ -868,6 +870,29 @@ static void si_hotplug_work(struct work_struct *work)
 }
 
 /*
+ * The clock of the ports comes from the system clock. A transfer returns wrong
+ * data when its speed changes so there can't be any during a switch.
+ */
+static int si_cpufreq_notify(struct notifier_block *nb, unsigned long event,
+			     void *data)
+{
+	struct si_drvdata *drvdata =
+		container_of(nb, struct si_drvdata, cpufreq_nb);
+
+	if (event == CPUFREQ_PRECHANGE) {
+		cancel_delayed_work_sync(&drvdata->hotplug_work);
+		out_be32(drvdata->io_base + SIPOLL, 0);
+		/* Let the last poll finish. */
+		usleep_range(1000, 2000);
+	} else if (event == CPUFREQ_POSTCHANGE) {
+		/* This also turns the polling back on. */
+		schedule_delayed_work(&drvdata->hotplug_work, 0);
+	}
+
+	return NOTIFY_OK;
+}
+
+/*
  * Setup routines.
  *
  */
@@ -934,6 +959,13 @@ static int si_of_probe(struct platform_device *odev)
 	si_scan_ports(drvdata);
 	schedule_delayed_work(&drvdata->hotplug_work, SI_HOTPLUG_TIME);
 
+	drvdata->cpufreq_nb.notifier_call = si_cpufreq_notify;
+	error = cpufreq_register_notifier(&drvdata->cpufreq_nb,
+					  CPUFREQ_TRANSITION_NOTIFIER);
+	if (error)
+		dev_warn(dev, "unable to register cpufreq notifier: %d\n",
+			 error);
+
 	return 0;
 
 err_free_drvdata:
@@ -950,6 +982,8 @@ static void si_of_remove(struct platform_device *odev)
 	int index;
 
 	if (drvdata) {
+		cpufreq_unregister_notifier(&drvdata->cpufreq_nb,
+					    CPUFREQ_TRANSITION_NOTIFIER);
 		drvdata->flags |= SI_QUIESCE;
 		cancel_delayed_work_sync(&drvdata->hotplug_work);
 
